@@ -134,16 +134,27 @@ class TeamAI:
         deadline = time.monotonic() + self.timeout_seconds
         last_problem = None
 
-        while time.monotonic() < deadline:
+        while True:
 
-            time.sleep(self.poll_interval)
+            # 기다리는 시간과 요청 시간 모두 남은 시간 안에서만 쓴다.
+            remaining = deadline - time.monotonic()
+
+            if remaining <= 0:
+                break
+
+            time.sleep(min(self.poll_interval, remaining))
+
+            remaining = deadline - time.monotonic()
+
+            if remaining <= 0:
+                break
 
             try:
 
                 response = self.http.post(
                     self.result_url,
                     data=json.dumps({"requestId": request_id}).encode("utf-8"),
-                    timeout=REQUEST_TIMEOUT
+                    timeout=min(REQUEST_TIMEOUT, remaining)
                 )
 
                 if response.status_code >= 400:
@@ -157,8 +168,16 @@ class TeamAI:
                 last_problem = error.__class__.__name__
                 continue
 
-            if data.get("status") == "done" and data.get("answer"):
-                return to_plain_text(data["answer"])
+            # null, 배열 같은 응답은 조회 오류로 보고 계속 기다린다
+            # (여기서 예외가 나면 Ollama 대체 경로로 넘어가지 못한다).
+            if not isinstance(data, dict):
+                last_problem = f"응답 형식 오류 ({type(data).__name__})"
+                continue
+
+            answer = data.get("answer")
+
+            if data.get("status") == "done" and isinstance(answer, str) and answer.strip():
+                return to_plain_text(answer)
 
         detail = f", 마지막 오류: {last_problem}" if last_problem else ""
 

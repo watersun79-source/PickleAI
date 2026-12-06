@@ -683,27 +683,9 @@ class TeamAI:
         return f"{self.session_prefix}-{key}" + (f"-{tag}" if tag else "")
 
     def _save_session_tags(self):
-        """이름표를 파일에 남긴다 (_chat_lock 을 잡은 채 부른다). 남겼으면 True.
-        실패해도 이번 실행 동안은 메모리의 이름표를 쓴다."""
+        """이름표를 파일에 남긴다 (_chat_lock 을 잡은 채 부른다). 남겼으면 True."""
 
-        temp = self.sessions_file + ".tmp"
-
-        try:
-
-            with open(temp, "w", encoding="utf-8") as f:
-                json.dump(self._session_tags, f)
-                f.flush()
-                os.fsync(f.fileno())
-
-            os.replace(temp, self.sessions_file)
-
-            return True
-
-        except OSError as error:
-
-            print("pickle_team_sessions.json 을 저장하지 못했습니다:", error)
-
-            return False
+        return write_session_tags(self.sessions_file, self._session_tags)
 
     def _begin(self, key, kind):
         """대화 key 에서 kind('answer' 또는 'case') 요청을 시작한다 (_chat_lock 을 잡은 채 부른다).
@@ -792,6 +774,47 @@ def read_session_tags(path):
         for key, tag in data.items()
         if isinstance(tag, str) and SESSION_TAG.fullmatch(tag)
     }
+
+
+def write_session_tags(path, tags):
+    """이름표를 파일에 남긴다 (임시 파일에 쓰고 디스크에 내린 뒤 바꿔 넣는다). 남겼으면 True."""
+
+    temp = path + ".tmp"
+
+    try:
+
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(tags, f)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace(temp, path)
+
+        return True
+
+    except OSError as error:
+
+        print("pickle_team_sessions.json 을 저장하지 못했습니다:", error)
+
+        return False
+
+
+def retire_chat_session(session_id):
+    """협업팀이 꺼져 있을 때(TeamAI 를 불러오지 않았을 때) 대화를 지우기 전에 부른다.
+
+    나중에 협업팀을 다시 켜도 같은 번호의 새 대화가 지운 대화의 서버 쪽 기억을
+    이어받지 않도록 이름표를 바꿔 남긴다. 협업팀을 설정한 적이 없으면
+    (pickle_team.json 도 이름표 파일도 없으면) 아무것도 하지 않는다.
+    남겼거나 할 일이 없으면 True, 남기지 못했으면 False.
+    """
+
+    if not (os.path.exists(CONFIG_FILE) or os.path.exists(SESSIONS_FILE)):
+        return True
+
+    tags = read_session_tags(SESSIONS_FILE)
+    tags[str(session_id)] = uuid.uuid4().hex[:12]
+
+    return write_session_tags(SESSIONS_FILE, tags)
 
 
 def without_profile_line(text):

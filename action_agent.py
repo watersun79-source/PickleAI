@@ -692,11 +692,13 @@ except Exception:
 
 try:
 
-    from team_ai import TeamAI, TeamAIError
+    from team_ai import TeamAI, TeamAIError, retire_chat_session
 
 except Exception:
 
     TeamAI = None
+
+    retire_chat_session = None
 
     class TeamAIError(Exception):
         pass
@@ -1526,7 +1528,20 @@ Assistant:
         # 대화 번호는 지운 뒤 다시 쓰일 수 있다. 그래서 DB 에서 지우기 전에
         # 이 번호의 협업팀 서버 이름표를 바꿔 파일에 남기고, 협업팀 답·신고 번호를 잊는다.
 
-        if self.team and not self.team.forget_chat(chat_id):
+        if self.team:
+
+            tagged = self.team.forget_chat(chat_id)
+
+        elif retire_chat_session:
+
+            # 협업팀이 꺼져 있어도, 나중에 다시 켰을 때를 위해 이름표를 바꿔 둔다.
+            tagged = retire_chat_session(chat_id)
+
+        else:
+
+            tagged = True
+
+        if not tagged:
 
             return (
                 "대화를 지우지 않았습니다: 협업팀 대화 이름표(pickle_team_sessions.json)를 "

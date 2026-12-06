@@ -766,15 +766,16 @@ def read_session_tags(path):
         print("pickle_team_sessions.json 을 읽지 못했습니다:", error)
         return None
 
-    if not isinstance(data, dict):
+    # 이름표 하나라도 형식이 틀리면 파일 전체를 읽지 못한 것으로 본다. 틀린 이름표를
+    # 건너뛰면 그 번호의 새 대화가 지운 대화의 서버 쪽 기억을 이어받을 수 있다.
+    if not (
+        isinstance(data, dict)
+        and all(isinstance(tag, str) and SESSION_TAG.fullmatch(tag) for tag in data.values())
+    ):
         print("pickle_team_sessions.json 형식이 잘못됐습니다")
         return None
 
-    return {
-        str(key): tag
-        for key, tag in data.items()
-        if isinstance(tag, str) and SESSION_TAG.fullmatch(tag)
-    }
+    return {str(key): tag for key, tag in data.items()}
 
 
 def write_session_tags(path, tags):

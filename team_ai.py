@@ -128,17 +128,32 @@ class TeamAI:
     # ========================================================
 
     def ask(self, message, session_id, context=""):
+        """협업팀의 답을 돌려준다. 실패하면 언제나 TeamAIError 만 낸다.
 
-        request_id = uuid.uuid4().hex
+        ActionAgent 는 TeamAIError 를 받으면 로컬 Ollama 로 대신 답하므로,
+        예상하지 못한 오류도 여기서 TeamAIError 로 바꿔 그 대체 경로가 꼭 돌게 한다.
+        """
 
-        self._submit({
-            "requestId": request_id,
-            "sessionId": f"{self.session_prefix}-{session_id}",
-            "message": message,
-            "context": (context or "") if self.share_memory else ""
-        })
+        try:
 
-        return self._wait_for_answer(request_id)
+            request_id = uuid.uuid4().hex
+
+            self._submit({
+                "requestId": request_id,
+                "sessionId": f"{self.session_prefix}-{session_id}",
+                "message": message,
+                "context": (context or "") if self.share_memory else ""
+            })
+
+            return self._wait_for_answer(request_id)
+
+        except TeamAIError:
+
+            raise
+
+        except Exception as error:
+
+            raise TeamAIError(f"예상하지 못한 오류 ({error.__class__.__name__})") from error
 
     # ========================================================
     # HTTP
@@ -305,7 +320,8 @@ class TeamAI:
 
             data = json.loads(body)
 
-        except ValueError as error:
+        # 너무 깊게 겹친 JSON 은 ValueError 가 아니라 RecursionError 를 낸다.
+        except (ValueError, RecursionError) as error:
 
             return None, error.__class__.__name__
 

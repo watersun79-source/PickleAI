@@ -634,15 +634,15 @@ class TeamAI:
 
         else:
 
-            key = str(session_id)
+            # 대화 삭제와 겹쳐도 한 번에 읽는다. None = 신고 없음, "" = 번호 없이 접수된 신고.
+            with self._chat_lock:
+                case_id = self.last_cases.get(str(session_id))
 
-            if key in self.last_cases and not self.last_cases[key]:
+            if case_id == "":
                 return None, (
                     "이 대화의 마지막 신고는 접수됐지만 신고 번호를 받지 못해 확인할 수 없습니다. "
                     "이전 신고는 '/진단 신고 번호' 처럼 번호를 함께 적어 확인하세요"
                 )
-
-            case_id = self.last_cases.get(key)
 
         if not case_id:
             return None, (

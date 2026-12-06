@@ -352,7 +352,7 @@ class TeamAI:
 
             # '---' 처럼 기호만 있던 답은 정리하면 빈 글이 된다. 다시 조회해도 같으므로
             # 바로 TeamAIError 를 내서 로컬 AI 가 대신 답하게 한다.
-            if not text:
+            if not text.strip():
                 raise TeamAIError("협업팀 답이 비어 있습니다")
 
             return text, None
@@ -424,7 +424,9 @@ def to_plain_text(text):
     text = INLINE_CODE.sub(lambda m: keep(inline_code_text(m.group(2))), text)
 
     # [글자](주소) -> 글자 (주소)
-    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", text)
+    # 정규식은 모두 선형 시간이어야 한다 (긴 답에서 채팅이 멈추지 않도록):
+    # 글자 부분은 다음 '[' 에서, 주소 부분은 다음 괄호·대괄호·공백에서 멈춘다.
+    text = re.sub(r"\[([^\[\]\n]{1,500})\]\((https?://[^()\[\]\s]{1,2048})\)", r"\1 (\2)", text)
 
     # 굵게/기울임, 짝이 맞지 않는 코드 기호
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
@@ -434,10 +436,11 @@ def to_plain_text(text):
     # 제목(#), 구분선(---)
     # 제목은 '#' 뒤에 띄어쓰기가 있을 때만 (#Python, #include 같은 글자는 그대로).
     text = re.sub(r"^[ \t]{0,3}#{1,6}(?:[ \t]+|$)", "", text, flags=re.MULTILINE)
-    text = re.sub(r"^\s*([-*_])\1{2,}\s*$", "", text, flags=re.MULTILINE)
+    # [ \t] 만 쓴다: \s 는 줄바꿈까지 넘어가 빈 줄이 많으면 제곱 시간이 걸린다.
+    text = re.sub(r"^[ \t]*([-*_])\1{2,}[ \t]*$", "", text, flags=re.MULTILINE)
 
     # '* 항목' -> '- 항목'
-    text = re.sub(r"^(\s*)\*\s+", r"\1- ", text, flags=re.MULTILINE)
+    text = re.sub(r"^([ \t]*)\*[ \t]+", r"\1- ", text, flags=re.MULTILINE)
 
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
 

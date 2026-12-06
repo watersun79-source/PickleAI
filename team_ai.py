@@ -39,6 +39,9 @@ CONFIG_FILE = os.path.join(
 
 REQUEST_TIMEOUT = 30
 
+# 마감 시각에 하는 마지막 결과 조회는 이 시간(초)만큼만 더 기다린다.
+FINAL_POLL_GRACE = 3
+
 
 class TeamAIError(Exception):
     """AI 협업팀에서 답을 받지 못했을 때."""
@@ -149,54 +152,71 @@ class TeamAI:
 
         while True:
 
-            # 기다리는 시간과 요청 시간 모두 남은 시간 안에서만 쓴다.
-            remaining = deadline - time.monotonic()
-
-            if remaining <= 0:
-                break
-
-            time.sleep(min(self.poll_interval, remaining))
+            # 마감 시각을 넘겨 쉬지 않고, 쉰 뒤에는 항상 한 번 조회한다
+            # (poll_interval 이 timeout 보다 길어도 마감 시각에 한 번은 확인한다).
+            # 요청 시간도 남은 시간으로 묶고, 마감 시각의 마지막 조회만
+            # FINAL_POLL_GRACE 초까지 기다린다.
+            time.sleep(max(0.0, min(self.poll_interval, deadline - time.monotonic())))
 
             remaining = deadline - time.monotonic()
 
-            if remaining <= 0:
+            answer, problem = self._poll_once(
+                request_id,
+                min(REQUEST_TIMEOUT, max(remaining, FINAL_POLL_GRACE))
+            )
+
+            if answer is not None:
+                return answer
+
+            if problem:
+                last_problem = problem
+
+            if deadline - time.monotonic() <= 0:
                 break
-
-            try:
-
-                response = self.http.post(
-                    self.result_url,
-                    data=json.dumps({"requestId": request_id}).encode("utf-8"),
-                    timeout=min(REQUEST_TIMEOUT, remaining)
-                )
-
-                if response.status_code >= 400:
-                    last_problem = f"HTTP {response.status_code}"
-                    continue
-
-                data = response.json()
-
-            except (requests.RequestException, ValueError) as error:
-
-                last_problem = error.__class__.__name__
-                continue
-
-            # null, 배열 같은 응답은 조회 오류로 보고 계속 기다린다
-            # (여기서 예외가 나면 Ollama 대체 경로로 넘어가지 못한다).
-            if not isinstance(data, dict):
-                last_problem = f"응답 형식 오류 ({type(data).__name__})"
-                continue
-
-            answer = data.get("answer")
-
-            if data.get("status") == "done" and isinstance(answer, str) and answer.strip():
-                return to_plain_text(answer)
 
         detail = f", 마지막 오류: {last_problem}" if last_problem else ""
 
         raise TeamAIError(
             f"{int(self.timeout_seconds)}초 안에 답이 오지 않았습니다{detail}"
         )
+
+    def _poll_once(self, request_id, timeout):
+        """결과를 한 번 조회한다. (답, 문제) 를 돌려준다. 답이 아직 없으면 답은 None."""
+
+        try:
+
+            response = self.http.post(
+                self.result_url,
+                data=json.dumps({"requestId": request_id}).encode("utf-8"),
+                timeout=timeout
+            )
+
+        except requests.RequestException as error:
+
+            return None, error.__class__.__name__
+
+        if response.status_code >= 400:
+            return None, f"HTTP {response.status_code}"
+
+        try:
+
+            data = response.json()
+
+        except ValueError as error:
+
+            return None, error.__class__.__name__
+
+        # null, 배열 같은 응답은 조회 오류로 보고 계속 기다린다
+        # (여기서 예외가 나면 Ollama 대체 경로로 넘어가지 못한다).
+        if not isinstance(data, dict):
+            return None, f"응답 형식 오류 ({type(data).__name__})"
+
+        answer = data.get("answer")
+
+        if data.get("status") == "done" and isinstance(answer, str) and answer.strip():
+            return to_plain_text(answer), None
+
+        return None, None
 
 
 # ============================================================
@@ -233,7 +253,8 @@ def to_plain_text(text):
     text = text.replace("```", "")
 
     # 제목(#), 구분선(---)
-    text = re.sub(r"^\s{0,3}#{1,6}\s*", "", text, flags=re.MULTILINE)
+    # 제목은 '#' 뒤에 띄어쓰기가 있을 때만 (#Python, #include 같은 글자는 그대로).
+    text = re.sub(r"^[ \t]{0,3}#{1,6}(?:[ \t]+|$)", "", text, flags=re.MULTILINE)
     text = re.sub(r"^\s*([-*_])\1{2,}\s*$", "", text, flags=re.MULTILINE)
 
     # '* 항목' -> '- 항목'

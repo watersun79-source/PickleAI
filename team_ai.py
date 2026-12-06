@@ -34,6 +34,7 @@ PickleAI)에게 문제를 알리고 답을 평가할 수 있다.
 붙여 pickle_team_sessions.json 에 남기므로, 같은 번호의 새 대화는 처음부터 시작한다.
 """
 
+import contextlib
 import json
 import math
 import os
@@ -62,6 +63,10 @@ SESSIONS_FILE = os.path.join(
 )
 
 SESSION_TAG = re.compile(r"[0-9a-f]{12}")
+
+# 이름표 파일을 바꾸는 동안 다른 PickleAI 를 기다리는 시간, 끝나지 못한 잠금을 버리는 나이 (초)
+TAGS_LOCK_WAIT_SECONDS = 5
+TAGS_LOCK_STALE_SECONDS = 30
 
 REQUEST_TIMEOUT = 30
 
@@ -225,8 +230,8 @@ class TeamAI:
 
         with self._chat_lock:
             self.last_answers.pop(chat_key, None)
-            token = self._begin(chat_key, "answer")
             server_session = self._server_session(chat_key)
+            token = self._begin(chat_key, "answer")
 
         message = without_profile_line(message)
 
@@ -655,10 +660,7 @@ class TeamAI:
             # 파일을 새로 읽어 이 번호의 이름표만 바꾼다 (다른 PickleAI 가 남긴 이름표는 그대로).
             # 파일에 남기지 못하면 아무것도 바꾸지 않는다. 그러면 새 대화가 지운 대화의
             # 서버 쪽 기억을 이어받을 수 있으므로, ActionAgent 는 이때 대화를 지우지 않는다.
-            tags = read_session_tags(self.sessions_file)
-            tags[key] = uuid.uuid4().hex[:12]
-
-            if not write_session_tags(self.sessions_file, tags):
+            if not rotate_session_tag(self.sessions_file, key):
                 return False
 
             self._latest.pop((key, "answer"), None)
@@ -672,7 +674,16 @@ class TeamAI:
         """협업팀 서버가 대화 내용을 묶는 이름 (_chat_lock 을 잡은 채 부른다).
         지운 적 있는 번호면 이름표를 붙인다."""
 
-        tag = read_session_tags(self.sessions_file).get(key)
+        tags = read_session_tags(self.sessions_file)
+
+        # 파일이 있는데 읽지 못하면 묻지 않는다. 이름표 없이 물으면 지운 대화의
+        # 서버 쪽 기억이 같은 번호의 새 대화로 이어질 수 있다.
+        if tags is None:
+            raise TeamAIError(
+                "pickle_team_sessions.json 을 읽지 못해 협업팀에 묻지 않았습니다 (파일을 확인하세요)"
+            )
+
+        tag = tags.get(key)
 
         return f"{self.session_prefix}-{key}" + (f"-{tag}" if tag else "")
 
@@ -741,7 +752,7 @@ class TeamAI:
 
 
 def read_session_tags(path):
-    """지운 대화 번호의 이름표를 읽는다. 파일이 없거나 잘못됐으면 빈 dict."""
+    """지운 대화 번호의 이름표를 읽는다. 파일이 없으면 빈 dict, 있는데 읽지 못하면 None."""
 
     try:
 
@@ -753,10 +764,11 @@ def read_session_tags(path):
 
     except (OSError, ValueError, RecursionError) as error:
         print("pickle_team_sessions.json 을 읽지 못했습니다:", error)
-        return {}
+        return None
 
     if not isinstance(data, dict):
-        return {}
+        print("pickle_team_sessions.json 형식이 잘못됐습니다")
+        return None
 
     return {
         str(key): tag
@@ -768,7 +780,8 @@ def read_session_tags(path):
 def write_session_tags(path, tags):
     """이름표를 파일에 남긴다 (임시 파일에 쓰고 디스크에 내린 뒤 바꿔 넣는다). 남겼으면 True."""
 
-    temp = path + ".tmp"
+    # 임시 파일 이름은 프로세스마다 다르게 해서 다른 PickleAI 의 임시 파일과 섞이지 않게 한다.
+    temp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
 
     try:
 
@@ -785,6 +798,74 @@ def write_session_tags(path, tags):
 
         print("pickle_team_sessions.json 을 저장하지 못했습니다:", error)
 
+        with contextlib.suppress(OSError):
+            os.remove(temp)
+
+        return False
+
+
+@contextlib.contextmanager
+def tags_file_lock(path):
+    """이름표 파일을 읽고 바꾸는 동안 다른 PickleAI 와 겹치지 않게 잠금 파일을 만든다.
+
+    TAGS_LOCK_WAIT_SECONDS 안에 잠그지 못하면 TimeoutError. 끝나지 못한 PickleAI 가 남긴
+    TAGS_LOCK_STALE_SECONDS 보다 오래된 잠금은 버린다.
+    """
+
+    lock = path + ".lock"
+    deadline = time.monotonic() + TAGS_LOCK_WAIT_SECONDS
+
+    while True:
+
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+
+        except FileExistsError:
+
+            with contextlib.suppress(OSError):
+
+                if time.time() - os.path.getmtime(lock) > TAGS_LOCK_STALE_SECONDS:
+                    os.remove(lock)
+                    continue
+
+            if time.monotonic() >= deadline:
+                raise TimeoutError("다른 PickleAI 가 이름표 파일을 쓰고 있습니다")
+
+            time.sleep(0.05)
+
+    try:
+        yield
+
+    finally:
+
+        os.close(fd)
+
+        with contextlib.suppress(OSError):
+            os.remove(lock)
+
+
+def rotate_session_tag(path, session_id):
+    """path 에서 대화 session_id 의 이름표를 새로 바꿔 남긴다. 남겼으면 True.
+    파일이 있는데 읽지 못하면 덮어쓰지 않고 False."""
+
+    try:
+
+        with tags_file_lock(path):
+
+            tags = read_session_tags(path)
+
+            if tags is None:
+                return False
+
+            tags[str(session_id)] = uuid.uuid4().hex[:12]
+
+            return write_session_tags(path, tags)
+
+    except OSError as error:
+
+        print("pickle_team_sessions.json 을 잠그지 못했습니다:", error)
+
         return False
 
 
@@ -800,10 +881,7 @@ def retire_chat_session(session_id):
     if not (os.path.exists(CONFIG_FILE) or os.path.exists(SESSIONS_FILE)):
         return True
 
-    tags = read_session_tags(SESSIONS_FILE)
-    tags[str(session_id)] = uuid.uuid4().hex[:12]
-
-    return write_session_tags(SESSIONS_FILE, tags)
+    return rotate_session_tag(SESSIONS_FILE, session_id)
 
 
 def without_profile_line(text):

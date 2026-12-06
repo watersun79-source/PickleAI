@@ -372,7 +372,8 @@ def read_as_it_arrives(response):
 # 언어 이름으로 보일 때만 떼어 낸다 (```print(1) 같은 코드는 남긴다).
 CODE_BLOCK = re.compile(r"```(?:[A-Za-z0-9_+#.\-]*[ \t]*\n)?(.*?)```", re.DOTALL)
 # 여는 백틱과 닫는 백틱 개수가 같아야 한 덩어리 (``a`b`` 처럼 안에 백틱이 있어도 된다).
-INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)")
+# 코드 블록(떼어 둔 자리 표시 \x00) 을 건너서 짝을 짓지 않는다.
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)([^\n\x00]+?)(?<!`)\1(?!`)")
 KEPT_MARK = re.compile(r"\x00(\d+)\x00")
 
 

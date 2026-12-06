@@ -16,6 +16,9 @@ Activepieces 웹훅은 30초 안에 응답해야 하므로, 질문은 "접수" �
 
 설정 파일이 없거나 enabled 가 false 이면 TeamAI.load() 가 None 을 돌려주고,
 PickleAI 는 원래대로 로컬 Ollama 로만 답한다.
+
+기본으로는 질문만 보낸다. 사용자 실명과 PickleAI 에 저장된 기억은
+pickle_team.json 에 "share_memory": true 가 있을 때만 함께 보낸다.
 """
 
 import json
@@ -71,6 +74,10 @@ class TeamAI:
         self.timeout_seconds = positive_seconds(config.get("timeout_seconds", 300), "timeout_seconds")
         self.poll_interval = positive_seconds(config.get("poll_interval_seconds", 5), "poll_interval_seconds")
 
+        # 실명·저장된 기억은 기본으로 PC 밖에 보내지 않는다.
+        # pickle_team.json 에 "share_memory": true 가 있을 때만 함께 보낸다.
+        self.share_memory = config.get("share_memory", False) is True
+
         self.http = requests.Session()
         self.http.headers.update({
             self.header_name: self.token,
@@ -114,7 +121,7 @@ class TeamAI:
             "requestId": request_id,
             "sessionId": f"{self.session_prefix}-{session_id}",
             "message": message,
-            "context": context or ""
+            "context": (context or "") if self.share_memory else ""
         })
 
         return self._wait_for_answer(request_id)
@@ -126,12 +133,19 @@ class TeamAI:
             response = self.http.post(
                 self.ask_url,
                 data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                timeout=REQUEST_TIMEOUT
+                timeout=REQUEST_TIMEOUT,
+                # 다른 주소로 넘어가면 토큰 헤더와 대화 내용이 그쪽으로 간다.
+                allow_redirects=False
             )
 
         except requests.RequestException as error:
 
             raise TeamAIError(f"질문을 보내지 못했습니다 ({error.__class__.__name__})")
+
+        if 300 <= response.status_code < 400:
+            raise TeamAIError(
+                f"질문 접수 실패 (HTTP {response.status_code}: 다른 주소로 이동하라는 응답은 따르지 않습니다)"
+            )
 
         if response.status_code in (401, 403):
             raise TeamAIError("토큰이 맞지 않습니다 (pickle_team.json 의 token 확인)")
@@ -188,14 +202,16 @@ class TeamAI:
             response = self.http.post(
                 self.result_url,
                 data=json.dumps({"requestId": request_id}).encode("utf-8"),
-                timeout=timeout
+                timeout=timeout,
+                allow_redirects=False
             )
 
         except requests.RequestException as error:
 
             return None, error.__class__.__name__
 
-        if response.status_code >= 400:
+        # 3xx(다른 주소로 이동)도 따르지 않고 조회 오류로 본다.
+        if response.status_code >= 300:
             return None, f"HTTP {response.status_code}"
 
         try:
@@ -223,8 +239,9 @@ class TeamAI:
 # 채팅 창은 일반 텍스트만 보여 주므로 마크다운 기호를 정리한다
 # ============================================================
 
-# ```언어\n코드``` 와 `코드`. 언어 이름은 바로 뒤에 줄바꿈이 있을 때만 떼어 낸다.
-CODE_BLOCK = re.compile(r"```(?:[^\n`]*\n)?(.*?)```", re.DOTALL)
+# ```언어\n코드``` 와 `코드`. 여는 ``` 뒤의 글자는 python, c++, c# 처럼
+# 언어 이름으로 보일 때만 떼어 낸다 (```print(1) 같은 코드는 남긴다).
+CODE_BLOCK = re.compile(r"```(?:[A-Za-z0-9_+#.\-]*[ \t]*\n)?(.*?)```", re.DOTALL)
 INLINE_CODE = re.compile(r"`([^`\n]+)`")
 KEPT_MARK = re.compile(r"\x00(\d+)\x00")
 

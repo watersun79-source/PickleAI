@@ -873,16 +873,16 @@ def rotate_session_tag(path, session_id):
 def retire_chat_session(session_id):
     """협업팀이 꺼져 있을 때(TeamAI 를 불러오지 않았을 때) 대화를 지우기 전에 부른다.
 
-    나중에 협업팀을 다시 켜도 같은 번호의 새 대화가 지운 대화의 서버 쪽 기억을
-    이어받지 않도록 이름표를 바꿔 남긴다. 협업팀을 설정한 적이 없으면
-    (pickle_team.json 도 이름표 파일도 없으면) 아무것도 하지 않는다.
-    남겼거나 할 일이 없으면 True, 남기지 못했으면 False.
+    나중에 협업팀을 켜도 같은 번호의 새 대화가 지운 대화의 서버 쪽 기억을
+    이어받지 않도록 언제나 이름표를 바꿔 남긴다 (pickle_team.json 을 잠시 치워 둔 경우 포함).
+    협업팀 설정 파일이나 이름표 파일이 있으면 남기지 못했을 때 False (대화를 지우지 않음).
+    둘 다 없으면 협업팀을 쓴 적이 없을 가능성이 크므로, 남기지 못해도 True (대화는 지움).
     """
 
-    if not (os.path.exists(CONFIG_FILE) or os.path.exists(SESSIONS_FILE)):
-        return True
+    configured = os.path.exists(CONFIG_FILE) or os.path.exists(SESSIONS_FILE)
+    saved = rotate_session_tag(SESSIONS_FILE, session_id)
 
-    return rotate_session_tag(SESSIONS_FILE, session_id)
+    return saved or not configured
 
 
 def without_profile_line(text):

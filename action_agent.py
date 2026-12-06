@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import glob
 import sqlite3
 import subprocess
@@ -686,6 +687,24 @@ except Exception:
 
 
 # ============================================================
+# AI TEAM (Gemini · ChatGPT · Claude)
+# ============================================================
+
+try:
+
+    from team_ai import TeamAI, TeamAIError, retire_chat_session
+
+except Exception:
+
+    TeamAI = None
+
+    retire_chat_session = None
+
+    class TeamAIError(Exception):
+        pass
+
+
+# ============================================================
 # ACTION AGENT
 # ============================================================
 
@@ -698,6 +717,12 @@ class ActionAgent:
         self.apps = AppScanner()
 
         self.ai = Ollama()
+
+        self.team = (
+            TeamAI.load()
+            if TeamAI
+            else None
+        )
 
         self.system = (
             SystemAgent()
@@ -794,9 +819,39 @@ User:
 Assistant:
 """
 
-        reply = self.ai.ask(
-            prompt
-        )
+        reply = None
+
+        fallback_note = ""
+
+        if self.team:
+
+            try:
+
+                reply = self.team.ask(
+                    message,
+                    session_id=self.current_chat,
+                    context=(identity + "\n" + memory_context).strip()
+                )
+
+            except TeamAIError as error:
+
+                fallback_note = (
+                    "[AI 협업팀 연결 실패: "
+                    + str(error)
+                    + " / 로컬 AI가 대신 답합니다]\n\n"
+                )
+
+                # 4AI 팀이 함께 원인을 찾도록 오류 내용만 알린다 (질문·기억은 보내지 않음).
+                try:
+                    self.team.report_error_async(error)
+                except Exception:
+                    pass
+
+        if reply is None:
+
+            reply = fallback_note + self.ai.ask(
+                prompt
+            )
 
         self.db.save_message(
             self.current_chat,
@@ -805,6 +860,225 @@ Assistant:
         )
 
         return reply
+
+    # ========================================================
+    # 4AI TEAM: FEEDBACK / PROBLEM REPORT
+    # ========================================================
+
+    # 맨 앞 👍 / 👎 바로 뒤의 피부색(👍🏻)·이모지 표시 문자(U+FE0F)만 무시한다 (같은 평가로 본다).
+    # 평가 의견과 신고 내용은 손대지 않고 그대로 보낸다.
+    EMOJI_MODIFIERS = re.compile(
+        "^[\U0001F3FB-\U0001F3FF\uFE0F]+"
+    )
+
+    RATING_EMOJIS = (
+        "👍",
+        "👎"
+    )
+
+    # 데스크톱 화면(gui/index.html)은 프로필 이름이 있으면 메시지 앞에
+    # '[User name: 이름]' 줄을 붙인다. 명령은 그 줄 다음부터 찾는다.
+    PROFILE_LINE = re.compile(
+        r"\[User name: [^\r\n]*\]\r?\n"
+    )
+
+    RATING_COMMANDS = (
+        ("👍", 1),
+        ("/good", 1),
+        ("/좋아", 1),
+        ("👎", -1),
+        ("/bad", -1),
+        ("/별로", -1)
+    )
+
+    REPORT_COMMANDS = (
+        "/신고",
+        "/report"
+    )
+
+    DIAGNOSIS_COMMANDS = (
+        "/진단",
+        "/diagnosis"
+    )
+
+    @staticmethod
+    def _command_rest(
+        text,
+        word
+    ):
+        """text 가 word 이거나 'word 내용' 이면 내용을 돌려준다. 아니면 None."""
+
+        head = text[:len(word)].lower()
+
+        if head != word:
+
+            return None
+
+        if len(text) == len(word):
+
+            return ""
+
+        if text[len(word)].isspace():
+
+            return text[len(word):].strip()
+
+        return None
+
+    def team_command(
+        self,
+        message
+    ):
+        """AI 협업팀 평가·신고 명령을 처리한다. 해당 명령이 아니면 None."""
+
+        text = str(message).strip()
+
+        profile = self.PROFILE_LINE.match(text)
+
+        if profile:
+
+            text = text[profile.end():].strip()
+
+        if text[:1] in self.RATING_EMOJIS:
+
+            text = text[:1] + self.EMOJI_MODIFIERS.sub(
+                "",
+                text[1:],
+                count=1
+            )
+
+        rating = None
+        rest = None
+
+        for word, value in self.RATING_COMMANDS:
+
+            rest = self._command_rest(
+                text,
+                word
+            )
+
+            if rest is not None:
+
+                rating = value
+                break
+
+        report = None
+
+        if rating is None:
+
+            for word in self.REPORT_COMMANDS:
+
+                report = self._command_rest(
+                    text,
+                    word
+                )
+
+                if report is not None:
+                    break
+
+        diagnosis = None
+
+        if rating is None and report is None:
+
+            for word in self.DIAGNOSIS_COMMANDS:
+
+                diagnosis = self._command_rest(
+                    text,
+                    word
+                )
+
+                if diagnosis is not None:
+                    break
+
+        if rating is None and report is None and diagnosis is None:
+
+            return None
+
+        if not (self.team and self.team.can_report()):
+
+            return (
+                "4AI 팀 신고·평가가 꺼져 있습니다. "
+                "pickle_team.json 에 report_url 을 넣고 PickleAI 를 다시 실행하세요."
+            )
+
+        try:
+
+            if rating == 1:
+
+                self.team.send_feedback(
+                    1,
+                    self.current_chat,
+                    rest
+                )
+
+                return (
+                    "👍 평가를 4AI 팀에 보냈습니다. "
+                    "이 답에 쓰인 교훈의 점수가 올라갑니다 (매일 새벽 4시 회고에서 반영)."
+                )
+
+            if rating == -1:
+
+                case_id = self.team.send_feedback(
+                    -1,
+                    self.current_chat,
+                    rest
+                )
+
+                return (
+                    "👎 평가를 4AI 팀에 보냈습니다. "
+                    "Gemini·ChatGPT·Claude 가 무엇이 부족했는지 함께 찾고, "
+                    "검증된 교훈은 다음 답에 씁니다."
+                    + (
+                        f"\n진단 번호: {case_id} · 1~2분 뒤 '/진단' 으로 결과를 볼 수 있어요."
+                        if case_id
+                        else "\n(진단 번호를 받지 못해 이번 진단은 '/진단' 으로 볼 수 없습니다.)"
+                    )
+                    + (
+                        ""
+                        if rest
+                        else "\n(다음에는 '👎 무엇이 아쉬웠는지' 처럼 이유를 함께 적어 주면 더 잘 배웁니다.)"
+                    )
+                )
+
+            if report is not None:
+
+                if not report:
+
+                    return "무엇이 문제인지 함께 적어 주세요. 예: /신고 답이 계속 영어로 나와요"
+
+                case_id = self.team.report_problem(
+                    report,
+                    self.current_chat
+                )
+
+                return (
+                    "문제를 4AI 팀에 알렸습니다. Gemini 가 원인을 조사하고, ChatGPT 가 해결책을 내고, "
+                    "Claude·Gemini 가 각각 검토합니다."
+                    + (
+                        f"\n신고 번호: {case_id} · 1~2분 뒤 '/진단' 으로 결과를 볼 수 있어요."
+                        if case_id
+                        else "\n(신고 번호를 받지 못해 이번 신고는 '/진단' 으로 볼 수 없습니다.)"
+                    )
+                )
+
+            # '/진단' 은 이 대화의 마지막 신고, '/진단 신고 번호' 는 그 신고를 확인한다.
+            answer, problem = self.team.check_diagnosis(
+                self.current_chat,
+                diagnosis or None
+            )
+
+            if answer:
+
+                return answer
+
+            if problem:
+
+                return "진단을 확인하지 못했습니다: " + problem
+
+            return "4AI 팀이 아직 원인을 찾는 중입니다. 잠시 뒤 '/진단' 을 다시 입력하세요."
+
+        except TeamAIError as error:
+
+            return "4AI 팀에 보내지 못했습니다: " + str(error)
 
     # ========================================================
     # COMMAND PROCESSOR
@@ -826,6 +1100,18 @@ Assistant:
             return ""
 
         cmd = message.lower()
+
+        # ====================================================
+        # 4AI TEAM: FEEDBACK / PROBLEM REPORT
+        # ====================================================
+
+        team_reply = self.team_command(
+            message
+        )
+
+        if team_reply is not None:
+
+            return team_reply
 
         # ====================================================
         # REMEMBER
@@ -1239,26 +1525,61 @@ Assistant:
 
         chat_id = int(chat_id)
 
-        self.db.delete_chat(
-            chat_id
-        )
+        # 대화 번호는 지운 뒤 다시 쓰일 수 있다. 그래서 DB 에서 지우기 전에
+        # 이 번호의 협업팀 서버 이름표를 바꿔 파일에 남기고, 협업팀 답·신고 번호를 잊는다.
 
-        # Make sure there is always
-        # a valid current chat.
+        if self.team:
 
-        chats = self.db.get_chats()
+            tagged = self.team.forget_chat(chat_id)
 
-        if chats:
+        elif retire_chat_session:
 
-            self.current_chat = chats[0][0]
+            # 협업팀이 꺼져 있어도, 나중에 다시 켰을 때를 위해 이름표를 바꿔 둔다.
+            tagged = retire_chat_session(chat_id)
 
         else:
 
-            self.current_chat = (
-                self.db.create_chat(
-                    "New Chat"
-                )
+            tagged = True
+
+        if not tagged:
+
+            return (
+                "대화를 지우지 않았습니다: 협업팀 대화 이름표(pickle_team_sessions.json)를 "
+                "저장하지 못했습니다. PickleAI 폴더에 쓸 수 있는지 확인하세요."
             )
+
+        try:
+
+            self.db.delete_chat(
+                chat_id
+            )
+
+            # Make sure there is always
+            # a valid current chat.
+
+            chats = self.db.get_chats()
+
+            if chats:
+
+                self.current_chat = chats[0][0]
+
+            else:
+
+                self.current_chat = (
+                    self.db.create_chat(
+                        "New Chat"
+                    )
+                )
+
+        finally:
+
+            # 지우는 동안 막아 둔 이 번호의 협업팀 질문을 다시 받는다 (이제 새 대화의 번호).
+
+            if self.team:
+
+                self.team.chat_deleted(
+                    chat_id
+                )
 
         return "Deleted"
 
@@ -1628,4 +1949,4 @@ Assistant:
                 "action": "date"
             }
 
-        ]
+        ]

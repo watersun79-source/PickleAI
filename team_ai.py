@@ -480,8 +480,8 @@ class TeamAI:
             "comment": str(comment or "")[:1000]
         })
 
-        if case_id:
-            remember(self.last_cases, str(session_id), case_id)
+        # 번호가 없어도 기록한다. 그래야 '/진단' 이 이전 신고의 결과를 이번 것처럼 보여 주지 않는다.
+        remember(self.last_cases, str(session_id), case_id)
 
         return case_id
 
@@ -516,7 +516,7 @@ class TeamAI:
 
         case_id = self._send_report(payload)
 
-        if rating == -1 and case_id:
+        if rating == -1:
             remember(self.last_cases, str(session_id), case_id)
 
         return case_id
@@ -592,7 +592,15 @@ class TeamAI:
 
         else:
 
-            case_id = self.last_cases.get(str(session_id))
+            key = str(session_id)
+
+            if key in self.last_cases and not self.last_cases[key]:
+                return None, (
+                    "이 대화의 마지막 신고는 접수됐지만 신고 번호를 받지 못해 확인할 수 없습니다. "
+                    "이전 신고는 '/진단 신고 번호' 처럼 번호를 함께 적어 확인하세요"
+                )
+
+            case_id = self.last_cases.get(key)
 
         if not case_id:
             return None, (

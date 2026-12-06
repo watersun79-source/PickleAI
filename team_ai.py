@@ -455,7 +455,14 @@ class TeamAI:
         if not isinstance(data, dict):
             return ""
 
-        return re.sub(r"[^A-Za-z0-9_.:-]", "", str(data.get("caseId") or ""))[:100]
+        # '/진단' 이 확인하는 형식과 똑같을 때만 신고 번호로 쓴다 (고쳐 쓰지 않는다).
+        # 형식이 다르면 접수는 됐지만 번호는 알리지도 기억하지도 않는다.
+        case_id = data.get("caseId")
+
+        if isinstance(case_id, str) and CASE_ID.fullmatch(case_id):
+            return case_id
+
+        return ""
 
     def report_problem(self, problem, session_id, comment=""):
         """대화 session_id 에서 사용자가 직접 문제를 알린다. 4AI 팀이 함께 원인을 찾는다.

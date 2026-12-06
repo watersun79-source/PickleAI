@@ -29,6 +29,9 @@ PickleAI)에게 문제를 알리고 답을 평가할 수 있다.
   - 👍 / 👎 로 마지막 협업팀 답을 평가하면, 그 답에 쓰인 교훈의 점수가
     오르내린다. 👎 는 4AI 팀이 무엇이 부족했는지 함께 찾는다.
   - '/신고 내용' 으로 직접 문제를 알리고, '/진단' 으로 결과를 본다.
+
+협업팀 서버는 대화 번호로 이전 내용을 기억한다. 대화를 지우면 그 번호에 새 이름표를
+붙여 pickle_team_sessions.json 에 남기므로, 같은 번호의 새 대화는 처음부터 시작한다.
 """
 
 import json
@@ -51,6 +54,14 @@ CONFIG_FILE = os.path.join(
     BASE_DIR,
     "pickle_team.json"
 )
+
+# 지운 대화 번호에 붙인 새 이름표 (대화 번호 -> 임의 값). 비밀 값은 들어 있지 않다.
+SESSIONS_FILE = os.path.join(
+    BASE_DIR,
+    "pickle_team_sessions.json"
+)
+
+SESSION_TAG = re.compile(r"[0-9a-f]{12}")
 
 REQUEST_TIMEOUT = 30
 
@@ -149,6 +160,12 @@ class TeamAI:
         self._chat_lock = threading.Lock()
         self._latest = {}
 
+        # 협업팀 서버는 '접두어-대화번호' 로 대화 내용을 기억한다. SQLite 는 지운 대화의
+        # 번호를 새 대화에 다시 쓸 수 있으므로, 지운 번호에는 새 이름표를 붙여 파일에 남긴다.
+        # 그러면 새 대화가 지운 대화의 서버 쪽 기억을 이어받지 않는다.
+        self.sessions_file = SESSIONS_FILE
+        self._session_tags = read_session_tags(self.sessions_file)
+
         self._report_lock = threading.Lock()
         self._auto_reports = []        # (시각, 오류 종류)
 
@@ -211,7 +228,7 @@ class TeamAI:
 
             self._submit({
                 "requestId": request_id,
-                "sessionId": f"{self.session_prefix}-{session_id}",
+                "sessionId": self._server_session(chat_key),
                 "message": message,
                 "context": (context or "") if self.share_memory else ""
             })
@@ -609,6 +626,32 @@ class TeamAI:
             self._latest.pop((key, "case"), None)
             self.last_answers.pop(key, None)
             self.last_cases.pop(key, None)
+            self._session_tags[key] = uuid.uuid4().hex[:12]
+            self._save_session_tags()
+
+    def _server_session(self, key):
+        """협업팀 서버가 대화 내용을 묶는 이름. 지운 적 있는 번호면 이름표를 붙인다."""
+
+        with self._chat_lock:
+            tag = self._session_tags.get(key)
+
+        return f"{self.session_prefix}-{key}" + (f"-{tag}" if tag else "")
+
+    def _save_session_tags(self):
+        """이름표를 파일에 남긴다 (_chat_lock 을 잡은 채 부른다). 실패해도 이번 실행 동안은 쓴다."""
+
+        temp = self.sessions_file + ".tmp"
+
+        try:
+
+            with open(temp, "w", encoding="utf-8") as f:
+                json.dump(self._session_tags, f)
+
+            os.replace(temp, self.sessions_file)
+
+        except OSError as error:
+
+            print("pickle_team_sessions.json 을 저장하지 못했습니다:", error)
 
     def _begin(self, key, kind, clear=None):
         """대화 key 에서 kind('answer' 또는 'case') 요청을 시작한다. 이 요청의 표시를 돌려준다."""
@@ -668,6 +711,31 @@ class TeamAI:
             return self._poll_once(case_id, REQUEST_TIMEOUT)
         except TeamAIError as error:
             return None, str(error)
+
+
+def read_session_tags(path):
+    """지운 대화 번호의 이름표를 읽는다. 파일이 없거나 잘못됐으면 빈 dict."""
+
+    try:
+
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+    except FileNotFoundError:
+        return {}
+
+    except (OSError, ValueError, RecursionError) as error:
+        print("pickle_team_sessions.json 을 읽지 못했습니다:", error)
+        return {}
+
+    if not isinstance(data, dict):
+        return {}
+
+    return {
+        str(key): tag
+        for key, tag in data.items()
+        if isinstance(tag, str) and SESSION_TAG.fullmatch(tag)
+    }
 
 
 def without_profile_line(text):

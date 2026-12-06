@@ -4,11 +4,13 @@ PickleAI <-> AI 협업팀 (Gemini · ChatGPT · Claude) 연결
 pickle_team.json 이 PickleAI 폴더에 있으면, PickleAI 가 직접 처리하지 않는
 일반 대화를 AI 협업팀에 맡긴다.
 
-  1. Gemini  : Google 검색으로 조사
+  1. Gemini  : Google 검색으로 조사 (공용 기억 근거 참고)
   2. ChatGPT : 조사 결과로 답변 초안 작성
-  3. Claude  : 초안 검토 후 최종 답변 정리
+  3. Gemini · Claude : 서로의 의견을 보지 않고 초안을 각각 검토
+     (Gemini 는 사실 확인, Claude 는 논리·빠진 내용 확인)
+  4. ChatGPT : 두 검토를 합쳐 최종 답변 정리 (끝에 "[팀 검토] ..." 한 줄)
 
-협업팀은 Activepieces 클라우드에서 돈다. 답이 나오기까지 1~2분이 걸리는데
+협업팀은 Activepieces 클라우드에서 돈다. 답이 나오기까지 1분 안팎이 걸리는데
 Activepieces 웹훅은 30초 안에 응답해야 하므로, 질문은 "접수" 주소로 보내고
 답은 "조회" 주소를 몇 초마다 확인해서 가져온다.
 

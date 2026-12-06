@@ -139,6 +139,11 @@ class TeamAI:
         self.last_answers = {}
         self.last_cases = {}
 
+        # 대화를 지울 때마다 그 대화 번호의 세대를 올린다. 지우기 전에 시작한 질문·신고가
+        # 나중에 끝나도 세대가 바뀌었으면 지운 대화의 답·신고 번호를 다시 기록하지 않는다.
+        self._chat_lock = threading.Lock()
+        self._chat_generations = {}
+
         self._report_lock = threading.Lock()
         self._auto_reports = []        # (시각, 오류 종류)
 
@@ -192,7 +197,10 @@ class TeamAI:
 
         # 이번 질문에 실패하면 👍/👎 가 이전 답에 잘못 붙지 않도록 먼저 비운다.
         chat_key = str(session_id)
-        self.last_answers.pop(chat_key, None)
+
+        with self._chat_lock:
+            self.last_answers.pop(chat_key, None)
+            generation = self._chat_generations.get(chat_key, 0)
 
         try:
 
@@ -207,7 +215,7 @@ class TeamAI:
 
             answer = self._wait_for_answer(request_id)
 
-            remember(self.last_answers, chat_key, {
+            self._remember_for_chat(self.last_answers, chat_key, generation, {
                 "requestId": request_id,
                 "question": str(message),
                 "answer": answer
@@ -473,6 +481,9 @@ class TeamAI:
         if not problem:
             raise TeamAIError("신고할 내용이 비어 있습니다")
 
+        key = str(session_id)
+        generation = self._generation(key)
+
         case_id = self._send_report({
             "type": "problem",
             "source": "pickle",
@@ -481,7 +492,7 @@ class TeamAI:
         })
 
         # 번호가 없어도 기록한다. 그래야 '/진단' 이 이전 신고의 결과를 이번 것처럼 보여 주지 않는다.
-        remember(self.last_cases, str(session_id), case_id)
+        self._remember_for_chat(self.last_cases, key, generation, case_id)
 
         return case_id
 
@@ -497,7 +508,11 @@ class TeamAI:
             raise ValueError("rating 은 1 또는 -1 이어야 합니다")
 
         # 다른 대화의 답을 평가하거나 그 내용을 보내지 않도록 이 대화의 답만 쓴다.
-        last = self.last_answers.get(str(session_id))
+        key = str(session_id)
+
+        with self._chat_lock:
+            last = self.last_answers.get(key)
+            generation = self._chat_generations.get(key, 0)
 
         if not last:
             raise TeamAIError("이 대화에는 평가할 협업팀 답이 아직 없습니다")
@@ -517,7 +532,7 @@ class TeamAI:
         case_id = self._send_report(payload)
 
         if rating == -1:
-            remember(self.last_cases, str(session_id), case_id)
+            self._remember_for_chat(self.last_cases, key, generation, case_id)
 
         return case_id
 
@@ -584,8 +599,24 @@ class TeamAI:
         """
 
         key = str(session_id)
-        self.last_answers.pop(key, None)
-        self.last_cases.pop(key, None)
+
+        with self._chat_lock:
+            self._chat_generations[key] = self._chat_generations.get(key, 0) + 1
+            self.last_answers.pop(key, None)
+            self.last_cases.pop(key, None)
+
+    def _generation(self, key):
+
+        with self._chat_lock:
+            return self._chat_generations.get(key, 0)
+
+    def _remember_for_chat(self, store, key, generation, value):
+        """그 사이 대화가 지워지지 않았을 때만 (세대가 그대로일 때만) 기록한다."""
+
+        with self._chat_lock:
+
+            if self._chat_generations.get(key, 0) == generation:
+                remember(store, key, value)
 
     def check_diagnosis(self, session_id, case_id=None):
         """신고에 대한 4AI 팀 진단을 한 번 확인한다. (진단 글, 문제) 를 돌려준다.

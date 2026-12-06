@@ -972,6 +972,7 @@ Assistant:
 
                 self.team.send_feedback(
                     1,
+                    self.current_chat,
                     rest
                 )
 
@@ -984,6 +985,7 @@ Assistant:
 
                 case_id = self.team.send_feedback(
                     -1,
+                    self.current_chat,
                     rest
                 )
 

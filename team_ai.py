@@ -65,6 +65,9 @@ AUTO_REPORT_SAME_KIND_SECONDS = 1800   # 같은 종류 오류는 30분에 한 �
 AUTO_REPORT_MIN_GAP_SECONDS = 600      # 어떤 오류든 10분에 한 번
 AUTO_REPORT_DAILY_LIMIT = 10           # 24시간에 최대 10번
 
+# 👍/👎 로 평가할 수 있도록 마지막 협업팀 답을 기억하는 대화 수
+MAX_REMEMBERED_ANSWERS = 20
+
 
 class TeamAIError(Exception):
     """AI 협업팀에서 답을 받지 못했을 때."""
@@ -129,8 +132,8 @@ class TeamAI:
 
         self.auto_report = config.get("auto_report", True) is not False
 
-        # 평가(👍/👎)할 마지막 협업팀 답과, 결과를 확인할 마지막 신고 번호
-        self.last_answer = None
+        # 대화마다 평가(👍/👎)할 마지막 협업팀 답, 결과를 확인할 마지막 신고 번호
+        self.last_answers = {}
         self.last_case_id = None
 
         self._report_lock = threading.Lock()
@@ -185,7 +188,8 @@ class TeamAI:
         """
 
         # 이번 질문에 실패하면 👍/👎 가 이전 답에 잘못 붙지 않도록 먼저 비운다.
-        self.last_answer = None
+        chat_key = str(session_id)
+        self.last_answers.pop(chat_key, None)
 
         try:
 
@@ -200,11 +204,15 @@ class TeamAI:
 
             answer = self._wait_for_answer(request_id)
 
-            self.last_answer = {
+            self.last_answers[chat_key] = {
                 "requestId": request_id,
                 "question": str(message),
                 "answer": answer
             }
+
+            # 오래된 대화의 답은 잊는다 (최근 대화 몇 개만 평가할 수 있으면 된다).
+            while len(self.last_answers) > MAX_REMEMBERED_ANSWERS:
+                self.last_answers.pop(next(iter(self.last_answers)))
 
             return answer
 
@@ -469,8 +477,8 @@ class TeamAI:
 
         return case_id
 
-    def send_feedback(self, rating, comment=""):
-        """마지막 협업팀 답을 평가한다 (1 = 👍, -1 = 👎). 신고 번호를 돌려준다.
+    def send_feedback(self, rating, session_id, comment=""):
+        """대화 session_id 의 마지막 협업팀 답을 평가한다 (1 = 👍, -1 = 👎). 신고 번호를 돌려준다.
 
         👍/👎 는 그 답에 쓰인 교훈의 점수에 반영된다 (사람 평가는 AI 검토의 두 배).
         👎 일 때만 4AI 팀이 무엇이 부족했는지 찾을 수 있도록 질문과 답을 함께 보낸다
@@ -480,10 +488,11 @@ class TeamAI:
         if rating not in (1, -1):
             raise ValueError("rating 은 1 또는 -1 이어야 합니다")
 
-        last = self.last_answer
+        # 다른 대화의 답을 평가하거나 그 내용을 보내지 않도록 이 대화의 답만 쓴다.
+        last = self.last_answers.get(str(session_id))
 
         if not last:
-            raise TeamAIError("평가할 협업팀 답이 아직 없습니다")
+            raise TeamAIError("이 대화에는 평가할 협업팀 답이 아직 없습니다")
 
         payload = {
             "type": "feedback",

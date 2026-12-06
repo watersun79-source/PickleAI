@@ -174,6 +174,10 @@ class TeamAI:
         # PickleAI 가 그 대화를 지워 이름표가 바뀌었으면, 쓰기 전에 그 기록을 버린다.
         self._chat_sessions = {}
 
+        # 지우는 중인 대화 번호. 이름표를 바꾼 뒤 DB 에서 지울 때까지 그 대화로 새 질문을
+        # 보내지 않는다 (보내면 새 이름표, 곧 같은 번호의 새 대화 몫으로 서버에 남는다).
+        self._retiring = set()
+
         # 협업팀 서버는 '접두어-대화번호' 로 대화 내용을 기억한다. SQLite 는 지운 대화의
         # 번호를 새 대화에 다시 쓸 수 있으므로, 지운 번호에는 새 이름표를 붙여 파일에 남긴다.
         # 그러면 새 대화가 지운 대화의 서버 쪽 기억을 이어받지 않는다.
@@ -237,6 +241,10 @@ class TeamAI:
         chat_key = str(session_id)
 
         with self._chat_lock:
+
+            if chat_key in self._retiring:
+                raise TeamAIError("지우고 있는 대화라 협업팀에 묻지 않았습니다")
+
             self.last_answers.pop(chat_key, None)
             server_session = self._server_session(chat_key)
             token = self._begin(chat_key, "answer")
@@ -685,8 +693,16 @@ class TeamAI:
             self.last_answers.pop(key, None)
             self.last_cases.pop(key, None)
             self._chat_sessions.pop(key, None)
+            self._retiring.add(key)
 
             return True
+
+    def chat_deleted(self, session_id):
+        """forget_chat 뒤 대화를 DB 에서 지웠으면(또는 지우다 그만뒀으면) 부른다.
+        이제 그 번호는 새 대화의 것이므로 다시 질문을 받는다."""
+
+        with self._chat_lock:
+            self._retiring.discard(str(session_id))
 
     def _drop_if_replaced(self, key, session):
         """기록할 때와 서버 쪽 대화 이름이 다르면 (다른 PickleAI 가 이 대화를 지웠으면)
@@ -742,6 +758,11 @@ class TeamAI:
                 self._drop_if_replaced(key, session)
                 remember(store, key, value)
                 self._chat_sessions[key] = session
+
+                # 두 기록 어디에도 없는 대화의 이름은 버린다 (기록과 같이 개수가 묶이도록).
+                for old in [k for k in self._chat_sessions
+                            if k not in self.last_answers and k not in self.last_cases]:
+                    del self._chat_sessions[old]
 
     def check_diagnosis(self, session_id, case_id=None):
         """신고에 대한 4AI 팀 진단을 한 번 확인한다. (진단 글, 문제) 를 돌려준다.

@@ -1548,26 +1548,38 @@ Assistant:
                 "저장하지 못했습니다. PickleAI 폴더에 쓸 수 있는지 확인하세요."
             )
 
-        self.db.delete_chat(
-            chat_id
-        )
+        try:
 
-        # Make sure there is always
-        # a valid current chat.
-
-        chats = self.db.get_chats()
-
-        if chats:
-
-            self.current_chat = chats[0][0]
-
-        else:
-
-            self.current_chat = (
-                self.db.create_chat(
-                    "New Chat"
-                )
+            self.db.delete_chat(
+                chat_id
             )
+
+            # Make sure there is always
+            # a valid current chat.
+
+            chats = self.db.get_chats()
+
+            if chats:
+
+                self.current_chat = chats[0][0]
+
+            else:
+
+                self.current_chat = (
+                    self.db.create_chat(
+                        "New Chat"
+                    )
+                )
+
+        finally:
+
+            # 지우는 동안 막아 둔 이 번호의 협업팀 질문을 다시 받는다 (이제 새 대화의 번호).
+
+            if self.team:
+
+                self.team.chat_deleted(
+                    chat_id
+                )
 
         return "Deleted"
 

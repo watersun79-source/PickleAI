@@ -186,12 +186,19 @@ class TeamAI:
         with self._new_session() as http:
 
             # 다른 주소로 넘어가면 토큰 헤더와 대화 내용이 그쪽으로 가므로 따라가지 않는다.
-            response = http.post(
-                url,
-                data=data,
+            # http.post(allow_redirects=False) 도 Location 이 있으면 다음 요청을 준비하려고
+            # 리디렉션 본문을 제한 없이 다 읽으므로, 리디렉션을 다루지 않는 전송
+            # 어댑터로 바로 보낸다. 프록시·인증서 설정은 세션과 똑같이 적용한다.
+            request = http.prepare_request(requests.Request("POST", url, data=data))
+            settings = http.merge_environment_settings(request.url, {}, True, None, None)
+
+            response = http.get_adapter(request.url).send(
+                request,
+                stream=True,
                 timeout=timeout,
-                allow_redirects=False,
-                stream=True
+                verify=settings["verify"],
+                cert=settings["cert"],
+                proxies=settings["proxies"]
             )
 
             with response:
@@ -348,8 +355,18 @@ def read_as_it_arrives(response):
 # ```언어\n코드``` 와 `코드`. 여는 ``` 뒤의 글자는 python, c++, c# 처럼
 # 언어 이름으로 보일 때만 떼어 낸다 (```print(1) 같은 코드는 남긴다).
 CODE_BLOCK = re.compile(r"```(?:[A-Za-z0-9_+#.\-]*[ \t]*\n)?(.*?)```", re.DOTALL)
-INLINE_CODE = re.compile(r"`([^`\n]+)`")
+# 여는 백틱과 닫는 백틱 개수가 같아야 한 덩어리 (``a`b`` 처럼 안에 백틱이 있어도 된다).
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)")
 KEPT_MARK = re.compile(r"\x00(\d+)\x00")
+
+
+def inline_code_text(content):
+
+    # `` `a` `` 처럼 백틱 옆에 띄운 한 칸은 감싸기 위한 것이므로 뺀다.
+    if len(content) >= 2 and content[0] == " " and content[-1] == " " and content.strip():
+        return content[1:-1]
+
+    return content
 
 
 def to_plain_text(text):
@@ -365,7 +382,7 @@ def to_plain_text(text):
         return f"\x00{len(kept) - 1}\x00"
 
     text = CODE_BLOCK.sub(lambda m: keep(m.group(1).rstrip("\n")), text)
-    text = INLINE_CODE.sub(lambda m: keep(m.group(1)), text)
+    text = INLINE_CODE.sub(lambda m: keep(inline_code_text(m.group(2))), text)
 
     # [글자](주소) -> 글자 (주소)
     text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", text)

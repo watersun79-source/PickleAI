@@ -259,6 +259,11 @@ class TeamAI:
 
             raise TeamAIError(f"예상하지 못한 오류 ({error.__class__.__name__})") from error
 
+        finally:
+
+            # 실패한 요청의 표시도 지운다 (더 새 요청의 표시는 그대로 둔다).
+            self._abandon(chat_key, "answer", token)
+
     # ========================================================
     # HTTP
     # ========================================================
@@ -514,15 +519,21 @@ class TeamAI:
         with self._chat_lock:
             token = self._begin(key, "case")
 
-        case_id = self._send_report({
-            "type": "problem",
-            "source": "pickle",
-            "problem": problem[:3000],
-            "comment": str(comment or "")[:1000]
-        })
+        try:
 
-        # 번호가 없어도 기록한다. 그래야 '/진단' 이 이전 신고의 결과를 이번 것처럼 보여 주지 않는다.
-        self._finish(self.last_cases, key, "case", token, case_id)
+            case_id = self._send_report({
+                "type": "problem",
+                "source": "pickle",
+                "problem": problem[:3000],
+                "comment": str(comment or "")[:1000]
+            })
+
+            # 번호가 없어도 기록한다. 그래야 '/진단' 이 이전 신고의 결과를 이번 것처럼 보여 주지 않는다.
+            self._finish(self.last_cases, key, "case", token, case_id)
+
+        finally:
+
+            self._abandon(key, "case", token)
 
         return case_id
 
@@ -560,10 +571,17 @@ class TeamAI:
             payload["question"] = last["question"][:1000]
             payload["answer"] = last["answer"][:2000]
 
-        case_id = self._send_report(payload)
+        try:
 
-        if rating == -1:
-            self._finish(self.last_cases, key, "case", token, case_id)
+            case_id = self._send_report(payload)
+
+            if rating == -1:
+                self._finish(self.last_cases, key, "case", token, case_id)
+
+        finally:
+
+            if token is not None:
+                self._abandon(key, "case", token)
 
         return case_id
 
@@ -633,12 +651,28 @@ class TeamAI:
         key = str(session_id)
 
         with self._chat_lock:
+
+            old_tag = self._session_tags.get(key)
+            self._session_tags[key] = uuid.uuid4().hex[:12]
+
+            # 새 이름표를 파일에 남기지 못하면 아무것도 바꾸지 않는다.
+            # 다시 실행하면 이름표가 사라져 새 대화가 지운 대화의 서버 쪽 기억을
+            # 이어받을 수 있으므로, ActionAgent 는 이때 대화를 지우지 않는다.
+            if not self._save_session_tags():
+
+                if old_tag is None:
+                    self._session_tags.pop(key, None)
+                else:
+                    self._session_tags[key] = old_tag
+
+                return False
+
             self._latest.pop((key, "answer"), None)
             self._latest.pop((key, "case"), None)
             self.last_answers.pop(key, None)
             self.last_cases.pop(key, None)
-            self._session_tags[key] = uuid.uuid4().hex[:12]
-            return self._save_session_tags()
+
+            return True
 
     def _server_session(self, key):
         """협업팀 서버가 대화 내용을 묶는 이름 (_chat_lock 을 잡은 채 부른다).
@@ -679,6 +713,14 @@ class TeamAI:
         self._latest[(key, kind)] = token
 
         return token
+
+    def _abandon(self, key, kind, token):
+        """끝난 요청의 표시를 지운다. 더 새 요청이 생겼으면 그 표시는 두고 넘어간다."""
+
+        with self._chat_lock:
+
+            if self._latest.get((key, kind)) is token:
+                del self._latest[(key, kind)]
 
     def _finish(self, store, key, kind, token, value):
         """이 대화에서 가장 최근에 시작한 요청이고 그사이 대화가 지워지지 않았을 때만 기록한다."""

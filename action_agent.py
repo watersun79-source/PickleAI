@@ -1526,10 +1526,11 @@ Assistant:
         # 대화 번호는 지운 뒤 다시 쓰일 수 있다. 그래서 DB 에서 지우기 전에
         # 이 번호의 협업팀 서버 이름표를 바꿔 파일에 남기고, 협업팀 답·신고 번호를 잊는다.
 
-        if self.team:
+        if self.team and not self.team.forget_chat(chat_id):
 
-            self.team.forget_chat(
-                chat_id
+            return (
+                "대화를 지우지 않았습니다: 협업팀 대화 이름표(pickle_team_sessions.json)를 "
+                "저장하지 못했습니다. PickleAI 폴더에 쓸 수 있는지 확인하세요."
             )
 
         self.db.delete_chat(

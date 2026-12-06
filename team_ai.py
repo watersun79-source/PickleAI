@@ -19,6 +19,7 @@ PickleAI 는 원래대로 로컬 Ollama 로만 답한다.
 """
 
 import json
+import math
 import os
 import re
 import time
@@ -43,6 +44,18 @@ class TeamAIError(Exception):
     """AI 협업팀에서 답을 받지 못했을 때."""
 
 
+def positive_seconds(value, name):
+
+    # 0 이하·무한대·NaN 이면 설정을 읽을 때 거절한다 (load() 가 팀 연동을 끈다).
+    # 그대로 두면 질문을 보낸 뒤 time.sleep() 에서 오류가 나 Ollama 대체도 못 한다.
+    seconds = float(value)
+
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{name} 은(는) 0보다 큰 숫자여야 합니다: {value!r}")
+
+    return seconds
+
+
 class TeamAI:
 
     def __init__(self, config):
@@ -52,8 +65,8 @@ class TeamAI:
         self.header_name = config.get("header_name", "X-Pickle-Token")
         self.token = config["token"]
         self.session_prefix = config.get("session_prefix", "pickleai")
-        self.timeout_seconds = float(config.get("timeout_seconds", 300))
-        self.poll_interval = float(config.get("poll_interval_seconds", 5))
+        self.timeout_seconds = positive_seconds(config.get("timeout_seconds", 300), "timeout_seconds")
+        self.poll_interval = positive_seconds(config.get("poll_interval_seconds", 5), "poll_interval_seconds")
 
         self.http = requests.Session()
         self.http.headers.update({
@@ -190,17 +203,33 @@ class TeamAI:
 # 채팅 창은 일반 텍스트만 보여 주므로 마크다운 기호를 정리한다
 # ============================================================
 
+# ```언어\n코드``` 와 `코드`. 언어 이름은 바로 뒤에 줄바꿈이 있을 때만 떼어 낸다.
+CODE_BLOCK = re.compile(r"```(?:[^\n`]*\n)?(.*?)```", re.DOTALL)
+INLINE_CODE = re.compile(r"`([^`\n]+)`")
+KEPT_MARK = re.compile(r"\x00(\d+)\x00")
+
+
 def to_plain_text(text):
 
-    text = str(text).replace("\r\n", "\n")
+    text = str(text).replace("\r\n", "\n").replace("\x00", "")
+
+    # 코드는 손대지 않는다: 먼저 떼어 두었다가 마지막에 기호 없이 되돌린다.
+    # (그러지 않으면 #include 가 include 로, __init__ 이 init 으로 바뀐다.)
+    kept = []
+
+    def keep(content):
+        kept.append(content)
+        return f"\x00{len(kept) - 1}\x00"
+
+    text = CODE_BLOCK.sub(lambda m: keep(m.group(1).rstrip("\n")), text)
+    text = INLINE_CODE.sub(lambda m: keep(m.group(1)), text)
 
     # [글자](주소) -> 글자 (주소)
     text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", text)
 
-    # 굵게/기울임/코드 기호
+    # 굵게/기울임, 짝이 맞지 않는 코드 기호
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
     text = re.sub(r"__(.+?)__", r"\1", text)
-    text = re.sub(r"`([^`]+)`", r"\1", text)
     text = text.replace("```", "")
 
     # 제목(#), 구분선(---)
@@ -210,6 +239,6 @@ def to_plain_text(text):
     # '* 항목' -> '- 항목'
     text = re.sub(r"^(\s*)\*\s+", r"\1- ", text, flags=re.MULTILINE)
 
-    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
 
-    return text.strip()
+    return KEPT_MARK.sub(lambda m: kept[int(m.group(1))], text)

@@ -28,6 +28,7 @@ import re
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import requests
 
@@ -58,6 +59,19 @@ class RequestFailed(Exception):
     """웹훅 요청 하나가 실패했을 때. 메시지는 원래 오류 이름 (예: TimeoutError)."""
 
 
+def https_url(value, name):
+
+    # 토큰과 대화 내용이 그대로 보이지 않도록 https 주소만 받는다
+    # (http 주소면 load() 가 팀 연동을 끄고 PickleAI 는 로컬로 답한다).
+    url = str(value).strip()
+    parts = urlsplit(url)
+
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        raise ValueError(f"{name} 은(는) https:// 로 시작하는 주소여야 합니다")
+
+    return url
+
+
 def positive_seconds(value, name):
 
     # 0 이하·무한대·NaN 이면 설정을 읽을 때 거절한다 (load() 가 팀 연동을 끈다).
@@ -74,8 +88,8 @@ class TeamAI:
 
     def __init__(self, config):
 
-        self.ask_url = config["ask_url"]
-        self.result_url = config["result_url"]
+        self.ask_url = https_url(config["ask_url"], "ask_url")
+        self.result_url = https_url(config["result_url"], "result_url")
         self.header_name = config.get("header_name", "X-Pickle-Token")
         self.token = config["token"]
         self.session_prefix = config.get("session_prefix", "pickleai")
@@ -333,7 +347,15 @@ class TeamAI:
         answer = data.get("answer")
 
         if data.get("status") == "done" and isinstance(answer, str) and answer.strip():
-            return to_plain_text(answer), None
+
+            text = to_plain_text(answer)
+
+            # '---' 처럼 기호만 있던 답은 정리하면 빈 글이 된다. 다시 조회해도 같으므로
+            # 바로 TeamAIError 를 내서 로컬 AI 가 대신 답하게 한다.
+            if not text:
+                raise TeamAIError("협업팀 답이 비어 있습니다")
+
+            return text, None
 
         return None, None
 

@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import glob
 import sqlite3
 import subprocess
@@ -838,6 +839,12 @@ Assistant:
                     + " / 로컬 AI가 대신 답합니다]\n\n"
                 )
 
+                # 4AI 팀이 함께 원인을 찾도록 오류 내용만 알린다 (질문·기억은 보내지 않음).
+                try:
+                    self.team.report_error_async(error)
+                except Exception:
+                    pass
+
         if reply is None:
 
             reply = fallback_note + self.ai.ask(
@@ -851,6 +858,186 @@ Assistant:
         )
 
         return reply
+
+    # ========================================================
+    # 4AI TEAM: FEEDBACK / PROBLEM REPORT
+    # ========================================================
+
+    # 👍 / 👎 뒤의 피부색(👍🏻)·이모지 표시 문자(U+FE0F)는 무시한다 (같은 평가로 본다).
+    EMOJI_MODIFIERS = re.compile(
+        "[\U0001F3FB-\U0001F3FF\uFE0F]"
+    )
+
+    RATING_COMMANDS = (
+        ("👍", 1),
+        ("/good", 1),
+        ("/좋아", 1),
+        ("👎", -1),
+        ("/bad", -1),
+        ("/별로", -1)
+    )
+
+    REPORT_COMMANDS = (
+        "/신고",
+        "/report"
+    )
+
+    DIAGNOSIS_COMMANDS = (
+        "/진단",
+        "/diagnosis"
+    )
+
+    @staticmethod
+    def _command_rest(
+        text,
+        word
+    ):
+        """text 가 word 이거나 'word 내용' 이면 내용을 돌려준다. 아니면 None."""
+
+        head = text[:len(word)].lower()
+
+        if head != word:
+
+            return None
+
+        if len(text) == len(word):
+
+            return ""
+
+        if text[len(word)].isspace():
+
+            return text[len(word):].strip()
+
+        return None
+
+    def team_command(
+        self,
+        message
+    ):
+        """AI 협업팀 평가·신고 명령을 처리한다. 해당 명령이 아니면 None."""
+
+        text = self.EMOJI_MODIFIERS.sub(
+            "",
+            str(message)
+        ).strip()
+
+        rating = None
+        rest = None
+
+        for word, value in self.RATING_COMMANDS:
+
+            rest = self._command_rest(
+                text,
+                word
+            )
+
+            if rest is not None:
+
+                rating = value
+                break
+
+        report = None
+
+        if rating is None:
+
+            for word in self.REPORT_COMMANDS:
+
+                report = self._command_rest(
+                    text,
+                    word
+                )
+
+                if report is not None:
+                    break
+
+        diagnosis = rating is None and report is None and any(
+            self._command_rest(text, word) is not None
+            for word in self.DIAGNOSIS_COMMANDS
+        )
+
+        if rating is None and report is None and not diagnosis:
+
+            return None
+
+        if not (self.team and self.team.can_report()):
+
+            return (
+                "4AI 팀 신고·평가가 꺼져 있습니다. "
+                "pickle_team.json 에 report_url 을 넣고 PickleAI 를 다시 실행하세요."
+            )
+
+        try:
+
+            if rating == 1:
+
+                self.team.send_feedback(
+                    1,
+                    rest
+                )
+
+                return (
+                    "👍 평가를 4AI 팀에 보냈습니다. "
+                    "이 답에 쓰인 교훈의 점수가 올라갑니다 (매일 새벽 4시 회고에서 반영)."
+                )
+
+            if rating == -1:
+
+                case_id = self.team.send_feedback(
+                    -1,
+                    rest
+                )
+
+                return (
+                    "👎 평가를 4AI 팀에 보냈습니다. "
+                    "Gemini·ChatGPT·Claude 가 무엇이 부족했는지 함께 찾고, "
+                    "검증된 교훈은 다음 답에 씁니다."
+                    + (
+                        f"\n진단 번호: {case_id} · 1~2분 뒤 '/진단' 으로 결과를 볼 수 있어요."
+                        if case_id
+                        else ""
+                    )
+                    + (
+                        ""
+                        if rest
+                        else "\n(다음에는 '👎 무엇이 아쉬웠는지' 처럼 이유를 함께 적어 주면 더 잘 배웁니다.)"
+                    )
+                )
+
+            if report is not None:
+
+                if not report:
+
+                    return "무엇이 문제인지 함께 적어 주세요. 예: /신고 답이 계속 영어로 나와요"
+
+                case_id = self.team.report_problem(
+                    report
+                )
+
+                return (
+                    "문제를 4AI 팀에 알렸습니다. Gemini 가 원인을 조사하고, ChatGPT 가 해결책을 내고, "
+                    "Claude·Gemini 가 각각 검토합니다."
+                    + (
+                        f"\n신고 번호: {case_id} · 1~2분 뒤 '/진단' 으로 결과를 볼 수 있어요."
+                        if case_id
+                        else ""
+                    )
+                )
+
+            answer, problem = self.team.check_diagnosis()
+
+            if answer:
+
+                return answer
+
+            if problem:
+
+                return "진단을 확인하지 못했습니다: " + problem
+
+            return "4AI 팀이 아직 원인을 찾는 중입니다. 잠시 뒤 '/진단' 을 다시 입력하세요."
+
+        except TeamAIError as error:
+
+            return "4AI 팀에 보내지 못했습니다: " + str(error)
 
     # ========================================================
     # COMMAND PROCESSOR
@@ -872,6 +1059,18 @@ Assistant:
             return ""
 
         cmd = message.lower()
+
+        # ====================================================
+        # 4AI TEAM: FEEDBACK / PROBLEM REPORT
+        # ====================================================
+
+        team_reply = self.team_command(
+            message
+        )
+
+        if team_reply is not None:
+
+            return team_reply
 
         # ====================================================
         # REMEMBER
@@ -1674,4 +1873,4 @@ Assistant:
                 "action": "date"
             }
 
-        ]
+        ]

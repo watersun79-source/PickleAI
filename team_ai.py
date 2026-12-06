@@ -19,6 +19,16 @@ PickleAI 는 원래대로 로컬 Ollama 로만 답한다.
 
 기본으로는 질문만 보낸다. 사용자 실명과 PickleAI 에 저장된 기억은
 pickle_team.json 에 "share_memory": true 가 있을 때만 함께 보낸다.
+
+pickle_team.json 에 "report_url" 이 있으면 4AI 팀(Gemini · ChatGPT · Claude ·
+PickleAI)에게 문제를 알리고 답을 평가할 수 있다.
+
+  - 협업팀 연결이 실패하면 오류 내용만(질문·기억 없이) 자동으로 신고한다.
+    4AI 팀이 함께 원인을 찾고, 검증된 해결법은 교훈으로 저장해 다음에 쓴다.
+    ("auto_report": false 면 자동 신고를 하지 않는다.)
+  - 👍 / 👎 로 마지막 협업팀 답을 평가하면, 그 답에 쓰인 교훈의 점수가
+    오르내린다. 👎 는 4AI 팀이 무엇이 부족했는지 함께 찾는다.
+  - '/신고 내용' 으로 직접 문제를 알리고, '/진단' 으로 결과를 본다.
 """
 
 import json
@@ -49,6 +59,11 @@ FINAL_POLL_GRACE = 3
 
 # 웹훅 응답은 이 크기(바이트)까지만 받는다. 답은 보통 몇 KB 이다.
 MAX_RESPONSE_BYTES = 1_000_000
+
+# 자동 오류 신고는 신고 한 건마다 4AI 팀이 함께 진단하므로(유료 AI 호출) 횟수를 묶는다.
+AUTO_REPORT_SAME_KIND_SECONDS = 1800   # 같은 종류 오류는 30분에 한 번
+AUTO_REPORT_MIN_GAP_SECONDS = 600      # 어떤 오류든 10분에 한 번
+AUTO_REPORT_DAILY_LIMIT = 10           # 24시간에 최대 10번
 
 
 class TeamAIError(Exception):
@@ -100,6 +115,27 @@ class TeamAI:
         # pickle_team.json 에 "share_memory": true 가 있을 때만 함께 보낸다.
         self.share_memory = config.get("share_memory", False) is True
 
+        # 4AI 팀 문제 신고·평가 주소 (없으면 신고·평가 기능을 쓰지 않는다).
+        # 이 주소가 잘못돼도 질문·답 연동은 그대로 쓰고, 신고·평가만 끈다.
+        self.report_url = None
+        report_url = config.get("report_url")
+
+        if report_url:
+
+            try:
+                self.report_url = https_url(report_url, "report_url")
+            except ValueError as error:
+                print("4AI 팀 신고·평가를 쓰지 않습니다:", error)
+
+        self.auto_report = config.get("auto_report", True) is not False
+
+        # 평가(👍/👎)할 마지막 협업팀 답과, 결과를 확인할 마지막 신고 번호
+        self.last_answer = None
+        self.last_case_id = None
+
+        self._report_lock = threading.Lock()
+        self._auto_reports = []        # (시각, 오류 종류)
+
         self.headers = {
             self.header_name: self.token,
             "Content-Type": "application/json"
@@ -148,6 +184,9 @@ class TeamAI:
         예상하지 못한 오류도 여기서 TeamAIError 로 바꿔 그 대체 경로가 꼭 돌게 한다.
         """
 
+        # 이번 질문에 실패하면 👍/👎 가 이전 답에 잘못 붙지 않도록 먼저 비운다.
+        self.last_answer = None
+
         try:
 
             request_id = uuid.uuid4().hex
@@ -159,7 +198,15 @@ class TeamAI:
                 "context": (context or "") if self.share_memory else ""
             })
 
-            return self._wait_for_answer(request_id)
+            answer = self._wait_for_answer(request_id)
+
+            self.last_answer = {
+                "requestId": request_id,
+                "question": str(message),
+                "answer": answer
+            }
+
+            return answer
 
         except TeamAIError:
 
@@ -358,6 +405,175 @@ class TeamAI:
             return text, None
 
         return None, None
+
+    # ========================================================
+    # 4AI 팀 문제 신고 · 평가 (장기 기억 강화 학습)
+    # ========================================================
+
+    def can_report(self):
+
+        return self.report_url is not None
+
+    def _send_report(self, payload):
+        """신고·평가를 보낸다. 신고 번호(caseId)를 돌려주고, 실패하면 TeamAIError 를 낸다."""
+
+        if not self.report_url:
+            raise TeamAIError("pickle_team.json 에 report_url 이 없습니다")
+
+        try:
+
+            status, body = self._post(self.report_url, payload, REQUEST_TIMEOUT)
+
+        except RequestFailed as error:
+
+            raise TeamAIError(f"4AI 팀에 보내지 못했습니다 ({error})")
+
+        if 300 <= status < 400:
+            raise TeamAIError(f"4AI 팀 접수 실패 (HTTP {status}: 다른 주소로 이동하라는 응답은 따르지 않습니다)")
+
+        if status in (401, 403, 500):
+            raise TeamAIError(
+                f"4AI 팀 접수 실패 (HTTP {status}: 토큰이 틀렸거나 신고 흐름이 꺼져 있을 수 있습니다)"
+            )
+
+        # 오류 응답의 본문은 읽지 않는다 (_post_blocking 참고). 상태 코드만 알린다.
+        if status >= 400:
+            raise TeamAIError(f"4AI 팀 접수 실패 (HTTP {status})")
+
+        try:
+            data = json.loads(body) if body else {}
+        except (ValueError, RecursionError):
+            data = {}
+
+        if not isinstance(data, dict):
+            return ""
+
+        return re.sub(r"[^A-Za-z0-9_.:-]", "", str(data.get("caseId") or ""))[:100]
+
+    def report_problem(self, problem, comment=""):
+        """사용자가 직접 문제를 알린다. 4AI 팀이 함께 원인을 찾는다. 신고 번호를 돌려준다."""
+
+        problem = str(problem or "").strip()
+
+        if not problem:
+            raise TeamAIError("신고할 내용이 비어 있습니다")
+
+        case_id = self._send_report({
+            "type": "problem",
+            "source": "pickle",
+            "problem": problem[:3000],
+            "comment": str(comment or "")[:1000]
+        })
+
+        self.last_case_id = case_id or None
+
+        return case_id
+
+    def send_feedback(self, rating, comment=""):
+        """마지막 협업팀 답을 평가한다 (1 = 👍, -1 = 👎). 신고 번호를 돌려준다.
+
+        👍/👎 는 그 답에 쓰인 교훈의 점수에 반영된다 (사람 평가는 AI 검토의 두 배).
+        👎 일 때만 4AI 팀이 무엇이 부족했는지 찾을 수 있도록 질문과 답을 함께 보낸다
+        (둘 다 이미 협업팀이 주고받은 내용이다).
+        """
+
+        if rating not in (1, -1):
+            raise ValueError("rating 은 1 또는 -1 이어야 합니다")
+
+        last = self.last_answer
+
+        if not last:
+            raise TeamAIError("평가할 협업팀 답이 아직 없습니다")
+
+        payload = {
+            "type": "feedback",
+            "source": "pickle",
+            "requestId": last["requestId"],
+            "rating": rating,
+            "comment": str(comment or "")[:1000]
+        }
+
+        if rating == -1:
+            payload["question"] = last["question"][:1000]
+            payload["answer"] = last["answer"][:2000]
+
+        case_id = self._send_report(payload)
+
+        if rating == -1:
+            self.last_case_id = case_id or None
+
+        return case_id
+
+    def report_error_async(self, error):
+        """협업팀 연결 오류를 4AI 팀에 자동으로 알린다 (백그라운드, 실패해도 조용히 넘어감).
+
+        오류 내용과 연결 설정(시간 제한·조회 간격)만 보낸다. 질문·실명·기억은 보내지 않는다.
+        신고마다 4AI 팀이 진단하므로 횟수를 묶는다. 보냈으면 True.
+        """
+
+        if not (self.report_url and self.auto_report):
+            return False
+
+        text = str(error).strip()[:500]
+
+        if not text:
+            return False
+
+        kind = re.sub(r"\d+", "#", text)
+        now = time.monotonic()
+
+        with self._report_lock:
+
+            self._auto_reports = [
+                (at, k) for at, k in self._auto_reports if now - at < 24 * 3600
+            ]
+
+            if len(self._auto_reports) >= AUTO_REPORT_DAILY_LIMIT:
+                return False
+
+            for at, k in self._auto_reports:
+
+                if now - at < AUTO_REPORT_MIN_GAP_SECONDS:
+                    return False
+
+                if k == kind and now - at < AUTO_REPORT_SAME_KIND_SECONDS:
+                    return False
+
+            self._auto_reports.append((now, kind))
+
+        problem = (
+            "PickleAI 데스크톱 앱이 AI 협업팀에서 답을 받지 못해 로컬 AI 로 대신 답했습니다.\n"
+            f"오류: {text}\n"
+            "앱은 질문을 접수 웹훅에 보낸 뒤 결과 웹훅을 requestId 로 몇 초마다 조회합니다 "
+            f"(제한 시간 {self.timeout_seconds:g}초, 조회 간격 {self.poll_interval:g}초)."
+        )
+
+        def run():
+
+            try:
+                self._send_report({"type": "problem", "source": "pickle-auto", "problem": problem})
+            except Exception:
+                pass
+
+        threading.Thread(target=run, daemon=True).start()
+
+        return True
+
+    def check_diagnosis(self, case_id=None):
+        """신고에 대한 4AI 팀 진단을 한 번 확인한다. (진단 글, 문제) 를 돌려준다.
+
+        진단이 아직 없으면 (None, None), 확인하지 못하면 (None, 이유).
+        """
+
+        case_id = case_id or self.last_case_id
+
+        if not case_id:
+            return None, "확인할 신고가 없습니다"
+
+        try:
+            return self._poll_once(case_id, REQUEST_TIMEOUT)
+        except TeamAIError as error:
+            return None, str(error)
 
 
 def read_as_it_arrives(response):

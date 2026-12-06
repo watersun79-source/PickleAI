@@ -1523,18 +1523,18 @@ Assistant:
 
         chat_id = int(chat_id)
 
-        self.db.delete_chat(
-            chat_id
-        )
-
-        # 대화 번호는 다시 쓰일 수 있으므로, 새 대화를 만들기 전에
-        # 지운 대화의 협업팀 답과 신고 번호를 잊는다.
+        # 대화 번호는 지운 뒤 다시 쓰일 수 있다. 그래서 DB 에서 지우기 전에
+        # 이 번호의 협업팀 서버 이름표를 바꿔 파일에 남기고, 협업팀 답·신고 번호를 잊는다.
 
         if self.team:
 
             self.team.forget_chat(
                 chat_id
             )
+
+        self.db.delete_chat(
+            chat_id
+        )
 
         # Make sure there is always
         # a valid current chat.

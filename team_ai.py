@@ -155,8 +155,9 @@ class TeamAI:
         self.last_answers = {}
         self.last_cases = {}
 
-        # 대화마다 가장 최근에 시작한 질문·신고의 표시. 늦게 끝난 이전 요청이나
-        # 지운 대화의 요청은 표시가 달라 평가 대상·신고 번호를 덮어쓰지 못한다.
+        # 대화마다 가장 최근에 시작해 아직 끝나지 않은 질문·신고의 표시. 늦게 끝난 이전
+        # 요청이나 지운 대화의 요청은 표시가 달라 평가 대상·신고 번호를 덮어쓰지 못한다.
+        # 끝나거나, 더 새 요청이 생기거나, 대화를 지울 때까지 둔다 (개수 제한 없음).
         self._chat_lock = threading.Lock()
         self._latest = {}
 
@@ -622,7 +623,8 @@ class TeamAI:
         return True
 
     def forget_chat(self, session_id):
-        """지운 대화의 마지막 답과 신고 번호를 잊는다.
+        """지울 대화의 마지막 답과 신고 번호를 잊고, 서버 쪽 대화 이름표를 바꿔 파일에 남긴다.
+        대화를 DB 에서 지우기 전에 부른다. 이름표를 파일에 남겼으면 True.
 
         대화 번호는 지운 뒤 새 대화에 다시 쓰일 수 있다. 잊지 않으면 새 대화에서
         👎 가 지운 대화의 질문·답을 보내거나 '/진단' 이 그 신고 결과를 보여 준다.
@@ -636,7 +638,7 @@ class TeamAI:
             self.last_answers.pop(key, None)
             self.last_cases.pop(key, None)
             self._session_tags[key] = uuid.uuid4().hex[:12]
-            self._save_session_tags()
+            return self._save_session_tags()
 
     def _server_session(self, key):
         """협업팀 서버가 대화 내용을 묶는 이름 (_chat_lock 을 잡은 채 부른다).
@@ -647,7 +649,8 @@ class TeamAI:
         return f"{self.session_prefix}-{key}" + (f"-{tag}" if tag else "")
 
     def _save_session_tags(self):
-        """이름표를 파일에 남긴다 (_chat_lock 을 잡은 채 부른다). 실패해도 이번 실행 동안은 쓴다."""
+        """이름표를 파일에 남긴다 (_chat_lock 을 잡은 채 부른다). 남겼으면 True.
+        실패해도 이번 실행 동안은 메모리의 이름표를 쓴다."""
 
         temp = self.sessions_file + ".tmp"
 
@@ -655,19 +658,25 @@ class TeamAI:
 
             with open(temp, "w", encoding="utf-8") as f:
                 json.dump(self._session_tags, f)
+                f.flush()
+                os.fsync(f.fileno())
 
             os.replace(temp, self.sessions_file)
+
+            return True
 
         except OSError as error:
 
             print("pickle_team_sessions.json 을 저장하지 못했습니다:", error)
+
+            return False
 
     def _begin(self, key, kind):
         """대화 key 에서 kind('answer' 또는 'case') 요청을 시작한다 (_chat_lock 을 잡은 채 부른다).
         이 요청의 표시를 돌려준다."""
 
         token = object()
-        remember(self._latest, (key, kind), token)
+        self._latest[(key, kind)] = token
 
         return token
 
@@ -677,6 +686,7 @@ class TeamAI:
         with self._chat_lock:
 
             if self._latest.get((key, kind)) is token:
+                del self._latest[(key, kind)]
                 remember(store, key, value)
 
     def check_diagnosis(self, session_id, case_id=None):

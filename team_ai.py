@@ -164,8 +164,8 @@ class TeamAI:
         # 협업팀 서버는 '접두어-대화번호' 로 대화 내용을 기억한다. SQLite 는 지운 대화의
         # 번호를 새 대화에 다시 쓸 수 있으므로, 지운 번호에는 새 이름표를 붙여 파일에 남긴다.
         # 그러면 새 대화가 지운 대화의 서버 쪽 기억을 이어받지 않는다.
+        # 같은 폴더의 다른 PickleAI 가 지운 대화도 반영되도록 메모리에 두지 않고 매번 파일을 읽는다.
         self.sessions_file = SESSIONS_FILE
-        self._session_tags = read_session_tags(self.sessions_file)
 
         self._report_lock = threading.Lock()
         self._auto_reports = []        # (시각, 오류 종류)
@@ -652,19 +652,13 @@ class TeamAI:
 
         with self._chat_lock:
 
-            old_tag = self._session_tags.get(key)
-            self._session_tags[key] = uuid.uuid4().hex[:12]
+            # 파일을 새로 읽어 이 번호의 이름표만 바꾼다 (다른 PickleAI 가 남긴 이름표는 그대로).
+            # 파일에 남기지 못하면 아무것도 바꾸지 않는다. 그러면 새 대화가 지운 대화의
+            # 서버 쪽 기억을 이어받을 수 있으므로, ActionAgent 는 이때 대화를 지우지 않는다.
+            tags = read_session_tags(self.sessions_file)
+            tags[key] = uuid.uuid4().hex[:12]
 
-            # 새 이름표를 파일에 남기지 못하면 아무것도 바꾸지 않는다.
-            # 다시 실행하면 이름표가 사라져 새 대화가 지운 대화의 서버 쪽 기억을
-            # 이어받을 수 있으므로, ActionAgent 는 이때 대화를 지우지 않는다.
-            if not self._save_session_tags():
-
-                if old_tag is None:
-                    self._session_tags.pop(key, None)
-                else:
-                    self._session_tags[key] = old_tag
-
+            if not write_session_tags(self.sessions_file, tags):
                 return False
 
             self._latest.pop((key, "answer"), None)
@@ -678,14 +672,9 @@ class TeamAI:
         """협업팀 서버가 대화 내용을 묶는 이름 (_chat_lock 을 잡은 채 부른다).
         지운 적 있는 번호면 이름표를 붙인다."""
 
-        tag = self._session_tags.get(key)
+        tag = read_session_tags(self.sessions_file).get(key)
 
         return f"{self.session_prefix}-{key}" + (f"-{tag}" if tag else "")
-
-    def _save_session_tags(self):
-        """이름표를 파일에 남긴다 (_chat_lock 을 잡은 채 부른다). 남겼으면 True."""
-
-        return write_session_tags(self.sessions_file, self._session_tags)
 
     def _begin(self, key, kind):
         """대화 key 에서 kind('answer' 또는 'case') 요청을 시작한다 (_chat_lock 을 잡은 채 부른다).

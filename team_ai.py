@@ -54,6 +54,11 @@ CONFIG_FILE = os.path.join(
 
 REQUEST_TIMEOUT = 30
 
+# 데스크톱 화면(gui/index.html)은 프로필 이름이 있으면 메시지 첫 줄에
+# '[User name: 이름]' 을 붙인다. 이름은 share_memory 일 때만 context 로 보내므로
+# 협업팀·4AI 팀에 보내는 질문에서는 이 줄을 뗀다.
+PROFILE_LINE = re.compile(r"\[User name: [^\r\n]*\]\r?\n")
+
 # 마감 시각에 하는 마지막 결과 조회는 이 시간(초)만큼만 더 기다린다.
 FINAL_POLL_GRACE = 3
 
@@ -139,10 +144,10 @@ class TeamAI:
         self.last_answers = {}
         self.last_cases = {}
 
-        # 대화를 지울 때마다 그 대화 번호의 세대를 올린다. 지우기 전에 시작한 질문·신고가
-        # 나중에 끝나도 세대가 바뀌었으면 지운 대화의 답·신고 번호를 다시 기록하지 않는다.
+        # 대화마다 가장 최근에 시작한 질문·신고의 표시. 늦게 끝난 이전 요청이나
+        # 지운 대화의 요청은 표시가 달라 평가 대상·신고 번호를 덮어쓰지 못한다.
         self._chat_lock = threading.Lock()
-        self._chat_generations = {}
+        self._latest = {}
 
         self._report_lock = threading.Lock()
         self._auto_reports = []        # (시각, 오류 종류)
@@ -197,10 +202,8 @@ class TeamAI:
 
         # 이번 질문에 실패하면 👍/👎 가 이전 답에 잘못 붙지 않도록 먼저 비운다.
         chat_key = str(session_id)
-
-        with self._chat_lock:
-            self.last_answers.pop(chat_key, None)
-            generation = self._chat_generations.get(chat_key, 0)
+        token = self._begin(chat_key, "answer", clear=self.last_answers)
+        message = without_profile_line(message)
 
         try:
 
@@ -215,7 +218,7 @@ class TeamAI:
 
             answer = self._wait_for_answer(request_id)
 
-            self._remember_for_chat(self.last_answers, chat_key, generation, {
+            self._finish(self.last_answers, chat_key, "answer", token, {
                 "requestId": request_id,
                 "question": str(message),
                 "answer": answer
@@ -482,7 +485,7 @@ class TeamAI:
             raise TeamAIError("신고할 내용이 비어 있습니다")
 
         key = str(session_id)
-        generation = self._generation(key)
+        token = self._begin(key, "case")
 
         case_id = self._send_report({
             "type": "problem",
@@ -492,7 +495,7 @@ class TeamAI:
         })
 
         # 번호가 없어도 기록한다. 그래야 '/진단' 이 이전 신고의 결과를 이번 것처럼 보여 주지 않는다.
-        self._remember_for_chat(self.last_cases, key, generation, case_id)
+        self._finish(self.last_cases, key, "case", token, case_id)
 
         return case_id
 
@@ -512,7 +515,6 @@ class TeamAI:
 
         with self._chat_lock:
             last = self.last_answers.get(key)
-            generation = self._chat_generations.get(key, 0)
 
         if not last:
             raise TeamAIError("이 대화에는 평가할 협업팀 답이 아직 없습니다")
@@ -529,10 +531,12 @@ class TeamAI:
             payload["question"] = last["question"][:1000]
             payload["answer"] = last["answer"][:2000]
 
+        token = self._begin(key, "case") if rating == -1 else None
+
         case_id = self._send_report(payload)
 
         if rating == -1:
-            self._remember_for_chat(self.last_cases, key, generation, case_id)
+            self._finish(self.last_cases, key, "case", token, case_id)
 
         return case_id
 
@@ -601,21 +605,31 @@ class TeamAI:
         key = str(session_id)
 
         with self._chat_lock:
-            self._chat_generations[key] = self._chat_generations.get(key, 0) + 1
+            self._latest.pop((key, "answer"), None)
+            self._latest.pop((key, "case"), None)
             self.last_answers.pop(key, None)
             self.last_cases.pop(key, None)
 
-    def _generation(self, key):
+    def _begin(self, key, kind, clear=None):
+        """대화 key 에서 kind('answer' 또는 'case') 요청을 시작한다. 이 요청의 표시를 돌려준다."""
 
-        with self._chat_lock:
-            return self._chat_generations.get(key, 0)
-
-    def _remember_for_chat(self, store, key, generation, value):
-        """그 사이 대화가 지워지지 않았을 때만 (세대가 그대로일 때만) 기록한다."""
+        token = object()
 
         with self._chat_lock:
 
-            if self._chat_generations.get(key, 0) == generation:
+            if clear is not None:
+                clear.pop(key, None)
+
+            remember(self._latest, (key, kind), token)
+
+        return token
+
+    def _finish(self, store, key, kind, token, value):
+        """이 대화에서 가장 최근에 시작한 요청이고 그사이 대화가 지워지지 않았을 때만 기록한다."""
+
+        with self._chat_lock:
+
+            if self._latest.get((key, kind)) is token:
                 remember(store, key, value)
 
     def check_diagnosis(self, session_id, case_id=None):
@@ -654,6 +668,15 @@ class TeamAI:
             return self._poll_once(case_id, REQUEST_TIMEOUT)
         except TeamAIError as error:
             return None, str(error)
+
+
+def without_profile_line(text):
+    """데스크톱 화면이 붙인 프로필 이름 줄을 뗀 메시지를 돌려준다."""
+
+    text = str(text or "").strip()
+    match = PROFILE_LINE.match(text)
+
+    return text[match.end():].strip() if match else text
 
 
 def remember(store, key, value):

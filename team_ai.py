@@ -218,8 +218,15 @@ class TeamAI:
         """
 
         # 이번 질문에 실패하면 👍/👎 가 이전 답에 잘못 붙지 않도록 먼저 비운다.
+        # 요청 표시와 서버 쪽 대화 이름은 한 번에 정한다. 그 사이 대화가 지워져도
+        # 이 질문은 지운 대화의 이름으로 가고, 새 대화의 이름으로 가지 않는다.
         chat_key = str(session_id)
-        token = self._begin(chat_key, "answer", clear=self.last_answers)
+
+        with self._chat_lock:
+            self.last_answers.pop(chat_key, None)
+            token = self._begin(chat_key, "answer")
+            server_session = self._server_session(chat_key)
+
         message = without_profile_line(message)
 
         try:
@@ -228,7 +235,7 @@ class TeamAI:
 
             self._submit({
                 "requestId": request_id,
-                "sessionId": self._server_session(chat_key),
+                "sessionId": server_session,
                 "message": message,
                 "context": (context or "") if self.share_memory else ""
             })
@@ -502,7 +509,9 @@ class TeamAI:
             raise TeamAIError("신고할 내용이 비어 있습니다")
 
         key = str(session_id)
-        token = self._begin(key, "case")
+
+        with self._chat_lock:
+            token = self._begin(key, "case")
 
         case_id = self._send_report({
             "type": "problem",
@@ -530,8 +539,10 @@ class TeamAI:
         # 다른 대화의 답을 평가하거나 그 내용을 보내지 않도록 이 대화의 답만 쓴다.
         key = str(session_id)
 
+        # 답을 읽는 것과 요청 표시는 한 번에 한다. 그 사이 대화가 지워지면 둘 다 무효가 된다.
         with self._chat_lock:
             last = self.last_answers.get(key)
+            token = self._begin(key, "case") if last and rating == -1 else None
 
         if not last:
             raise TeamAIError("이 대화에는 평가할 협업팀 답이 아직 없습니다")
@@ -547,8 +558,6 @@ class TeamAI:
         if rating == -1:
             payload["question"] = last["question"][:1000]
             payload["answer"] = last["answer"][:2000]
-
-        token = self._begin(key, "case") if rating == -1 else None
 
         case_id = self._send_report(payload)
 
@@ -630,10 +639,10 @@ class TeamAI:
             self._save_session_tags()
 
     def _server_session(self, key):
-        """협업팀 서버가 대화 내용을 묶는 이름. 지운 적 있는 번호면 이름표를 붙인다."""
+        """협업팀 서버가 대화 내용을 묶는 이름 (_chat_lock 을 잡은 채 부른다).
+        지운 적 있는 번호면 이름표를 붙인다."""
 
-        with self._chat_lock:
-            tag = self._session_tags.get(key)
+        tag = self._session_tags.get(key)
 
         return f"{self.session_prefix}-{key}" + (f"-{tag}" if tag else "")
 
@@ -653,17 +662,12 @@ class TeamAI:
 
             print("pickle_team_sessions.json 을 저장하지 못했습니다:", error)
 
-    def _begin(self, key, kind, clear=None):
-        """대화 key 에서 kind('answer' 또는 'case') 요청을 시작한다. 이 요청의 표시를 돌려준다."""
+    def _begin(self, key, kind):
+        """대화 key 에서 kind('answer' 또는 'case') 요청을 시작한다 (_chat_lock 을 잡은 채 부른다).
+        이 요청의 표시를 돌려준다."""
 
         token = object()
-
-        with self._chat_lock:
-
-            if clear is not None:
-                clear.pop(key, None)
-
-            remember(self._latest, (key, kind), token)
+        remember(self._latest, (key, kind), token)
 
         return token
 

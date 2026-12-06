@@ -46,6 +46,11 @@ from urllib.parse import urlsplit
 
 import requests
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 
 BASE_DIR = os.path.dirname(
     os.path.abspath(__file__)
@@ -64,9 +69,8 @@ SESSIONS_FILE = os.path.join(
 
 SESSION_TAG = re.compile(r"[0-9a-f]{12}")
 
-# 이름표 파일을 바꾸는 동안 다른 PickleAI 를 기다리는 시간, 끝나지 못한 잠금을 버리는 나이 (초)
+# 이름표 파일을 바꾸는 동안 다른 PickleAI 를 기다리는 시간 (초)
 TAGS_LOCK_WAIT_SECONDS = 5
-TAGS_LOCK_STALE_SECONDS = 30
 
 REQUEST_TIMEOUT = 30
 
@@ -166,6 +170,10 @@ class TeamAI:
         self._chat_lock = threading.Lock()
         self._latest = {}
 
+        # 대화마다 마지막 답·신고 번호를 기록할 때의 서버 쪽 대화 이름. 같은 폴더의 다른
+        # PickleAI 가 그 대화를 지워 이름표가 바뀌었으면, 쓰기 전에 그 기록을 버린다.
+        self._chat_sessions = {}
+
         # 협업팀 서버는 '접두어-대화번호' 로 대화 내용을 기억한다. SQLite 는 지운 대화의
         # 번호를 새 대화에 다시 쓸 수 있으므로, 지운 번호에는 새 이름표를 붙여 파일에 남긴다.
         # 그러면 새 대화가 지운 대화의 서버 쪽 기억을 이어받지 않는다.
@@ -248,7 +256,7 @@ class TeamAI:
 
             answer = self._wait_for_answer(request_id)
 
-            self._finish(self.last_answers, chat_key, "answer", token, {
+            self._finish(self.last_answers, chat_key, "answer", token, server_session, {
                 "requestId": request_id,
                 "question": str(message),
                 "answer": answer
@@ -524,6 +532,12 @@ class TeamAI:
         with self._chat_lock:
             token = self._begin(key, "case")
 
+            # 이름표 파일을 읽지 못해도 신고는 보낸다 (그때는 '/진단' 이 이 신고를 찾지 못한다).
+            try:
+                session = self._server_session(key)
+            except TeamAIError:
+                session = None
+
         try:
 
             case_id = self._send_report({
@@ -534,7 +548,7 @@ class TeamAI:
             })
 
             # 번호가 없어도 기록한다. 그래야 '/진단' 이 이전 신고의 결과를 이번 것처럼 보여 주지 않는다.
-            self._finish(self.last_cases, key, "case", token, case_id)
+            self._finish(self.last_cases, key, "case", token, session, case_id)
 
         finally:
 
@@ -557,7 +571,10 @@ class TeamAI:
         key = str(session_id)
 
         # 답을 읽는 것과 요청 표시는 한 번에 한다. 그 사이 대화가 지워지면 둘 다 무효가 된다.
+        # 다른 PickleAI 가 이 대화를 지웠다면(이름표가 바뀌었으면) 남은 답은 쓰지 않는다.
         with self._chat_lock:
+            session = self._server_session(key)
+            self._drop_if_replaced(key, session)
             last = self.last_answers.get(key)
             token = self._begin(key, "case") if last and rating == -1 else None
 
@@ -581,7 +598,7 @@ class TeamAI:
             case_id = self._send_report(payload)
 
             if rating == -1:
-                self._finish(self.last_cases, key, "case", token, case_id)
+                self._finish(self.last_cases, key, "case", token, session, case_id)
 
         finally:
 
@@ -667,8 +684,18 @@ class TeamAI:
             self._latest.pop((key, "case"), None)
             self.last_answers.pop(key, None)
             self.last_cases.pop(key, None)
+            self._chat_sessions.pop(key, None)
 
             return True
+
+    def _drop_if_replaced(self, key, session):
+        """기록할 때와 서버 쪽 대화 이름이 다르면 (다른 PickleAI 가 이 대화를 지웠으면)
+        이 대화의 답·신고 번호를 버린다 (_chat_lock 을 잡은 채 부른다)."""
+
+        if key in self._chat_sessions and self._chat_sessions[key] != session:
+            self.last_answers.pop(key, None)
+            self.last_cases.pop(key, None)
+            del self._chat_sessions[key]
 
     def _server_session(self, key):
         """협업팀 서버가 대화 내용을 묶는 이름 (_chat_lock 을 잡은 채 부른다).
@@ -680,7 +707,7 @@ class TeamAI:
         # 서버 쪽 기억이 같은 번호의 새 대화로 이어질 수 있다.
         if tags is None:
             raise TeamAIError(
-                "pickle_team_sessions.json 을 읽지 못해 협업팀에 묻지 않았습니다 (파일을 확인하세요)"
+                "pickle_team_sessions.json 을 읽지 못했습니다 (파일을 확인하세요)"
             )
 
         tag = tags.get(key)
@@ -704,14 +731,17 @@ class TeamAI:
             if self._latest.get((key, kind)) is token:
                 del self._latest[(key, kind)]
 
-    def _finish(self, store, key, kind, token, value):
-        """이 대화에서 가장 최근에 시작한 요청이고 그사이 대화가 지워지지 않았을 때만 기록한다."""
+    def _finish(self, store, key, kind, token, session, value):
+        """이 대화에서 가장 최근에 시작한 요청이고 그사이 대화가 지워지지 않았을 때만 기록한다.
+        기록할 때의 서버 쪽 대화 이름(session)도 함께 남긴다."""
 
         with self._chat_lock:
 
             if self._latest.get((key, kind)) is token:
                 del self._latest[(key, kind)]
+                self._drop_if_replaced(key, session)
                 remember(store, key, value)
+                self._chat_sessions[key] = session
 
     def check_diagnosis(self, session_id, case_id=None):
         """신고에 대한 4AI 팀 진단을 한 번 확인한다. (진단 글, 문제) 를 돌려준다.
@@ -730,8 +760,17 @@ class TeamAI:
         else:
 
             # 대화 삭제와 겹쳐도 한 번에 읽는다. None = 신고 없음, "" = 번호 없이 접수된 신고.
+            # 다른 PickleAI 가 이 대화를 지웠다면(이름표가 바뀌었으면) 남은 신고 번호는 쓰지 않는다.
+            key = str(session_id)
+
             with self._chat_lock:
-                case_id = self.last_cases.get(str(session_id))
+
+                try:
+                    self._drop_if_replaced(key, self._server_session(key))
+                except TeamAIError as error:
+                    return None, str(error)
+
+                case_id = self.last_cases.get(key)
 
             if case_id == "":
                 return None, (
@@ -805,45 +844,56 @@ def write_session_tags(path, tags):
         return False
 
 
+def lock_file_now(handle):
+    """열린 잠금 파일을 운영체제 잠금으로 잠근다. 이미 잠겨 있으면 OSError."""
+
+    if os.name == "nt":
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def unlock_file(handle):
+
+    if os.name == "nt":
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 @contextlib.contextmanager
 def tags_file_lock(path):
-    """이름표 파일을 읽고 바꾸는 동안 다른 PickleAI 와 겹치지 않게 잠금 파일을 만든다.
+    """이름표 파일을 읽고 바꾸는 동안 다른 PickleAI 와 겹치지 않게 잠근다.
 
-    TAGS_LOCK_WAIT_SECONDS 안에 잠그지 못하면 TimeoutError. 끝나지 못한 PickleAI 가 남긴
-    TAGS_LOCK_STALE_SECONDS 보다 오래된 잠금은 버린다.
+    운영체제 잠금(Windows msvcrt, 그 밖 flock)이라 잠근 프로그램이 살아 있는 동안은
+    다른 쪽이 빼앗을 수 없고, 프로그램이 끝나면 저절로 풀린다. 잠금 파일은 남겨 둔다.
+    TAGS_LOCK_WAIT_SECONDS 안에 잠그지 못하면 TimeoutError.
     """
 
-    lock = path + ".lock"
     deadline = time.monotonic() + TAGS_LOCK_WAIT_SECONDS
 
-    while True:
+    with open(path + ".lock", "a+b") as handle:
+
+        while True:
+
+            try:
+                lock_file_now(handle)
+                break
+
+            except OSError:
+
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("다른 PickleAI 가 이름표 파일을 쓰고 있습니다")
+
+                time.sleep(0.05)
 
         try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
+            yield
 
-        except FileExistsError:
-
-            with contextlib.suppress(OSError):
-
-                if time.time() - os.path.getmtime(lock) > TAGS_LOCK_STALE_SECONDS:
-                    os.remove(lock)
-                    continue
-
-            if time.monotonic() >= deadline:
-                raise TimeoutError("다른 PickleAI 가 이름표 파일을 쓰고 있습니다")
-
-            time.sleep(0.05)
-
-    try:
-        yield
-
-    finally:
-
-        os.close(fd)
-
-        with contextlib.suppress(OSError):
-            os.remove(lock)
+        finally:
+            unlock_file(handle)
 
 
 def rotate_session_tag(path, session_id):

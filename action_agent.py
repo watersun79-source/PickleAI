@@ -863,9 +863,15 @@ Assistant:
     # 4AI TEAM: FEEDBACK / PROBLEM REPORT
     # ========================================================
 
-    # 👍 / 👎 뒤의 피부색(👍🏻)·이모지 표시 문자(U+FE0F)는 무시한다 (같은 평가로 본다).
+    # 맨 앞 👍 / 👎 바로 뒤의 피부색(👍🏻)·이모지 표시 문자(U+FE0F)만 무시한다 (같은 평가로 본다).
+    # 평가 의견과 신고 내용은 손대지 않고 그대로 보낸다.
     EMOJI_MODIFIERS = re.compile(
-        "[\U0001F3FB-\U0001F3FF\uFE0F]"
+        "^[\U0001F3FB-\U0001F3FF\uFE0F]+"
+    )
+
+    RATING_EMOJIS = (
+        "👍",
+        "👎"
     )
 
     RATING_COMMANDS = (
@@ -916,10 +922,15 @@ Assistant:
     ):
         """AI 협업팀 평가·신고 명령을 처리한다. 해당 명령이 아니면 None."""
 
-        text = self.EMOJI_MODIFIERS.sub(
-            "",
-            str(message)
-        ).strip()
+        text = str(message).strip()
+
+        if text[:1] in self.RATING_EMOJIS:
+
+            text = text[:1] + self.EMOJI_MODIFIERS.sub(
+                "",
+                text[1:],
+                count=1
+            )
 
         rating = None
         rest = None

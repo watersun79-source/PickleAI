@@ -1,0 +1,194 @@
+"""
+PickleAI <-> AI 협업팀 (Gemini · ChatGPT · Claude) 연결
+
+pickle_team.json 이 PickleAI 폴더에 있으면, PickleAI 가 직접 처리하지 않는
+일반 대화를 AI 협업팀에 맡긴다.
+
+  1. Gemini  : Google 검색으로 조사
+  2. ChatGPT : 조사 결과로 답변 초안 작성
+  3. Claude  : 초안 검토 후 최종 답변 정리
+
+협업팀은 Activepieces 클라우드에서 돈다. 답이 나오기까지 1~2분이 걸리는데
+Activepieces 웹훅은 30초 안에 응답해야 하므로, 질문은 "접수" 주소로 보내고
+답은 "조회" 주소를 몇 초마다 확인해서 가져온다.
+
+설정 파일이 없거나 enabled 가 false 이면 TeamAI.load() 가 None 을 돌려주고,
+PickleAI 는 원래대로 로컬 Ollama 로만 답한다.
+"""
+
+import json
+import os
+import re
+import time
+import uuid
+
+import requests
+
+
+BASE_DIR = os.path.dirname(
+    os.path.abspath(__file__)
+)
+
+CONFIG_FILE = os.path.join(
+    BASE_DIR,
+    "pickle_team.json"
+)
+
+REQUEST_TIMEOUT = 30
+
+
+class TeamAIError(Exception):
+    """AI 협업팀에서 답을 받지 못했을 때."""
+
+
+class TeamAI:
+
+    def __init__(self, config):
+
+        self.ask_url = config["ask_url"]
+        self.result_url = config["result_url"]
+        self.header_name = config.get("header_name", "X-Pickle-Token")
+        self.token = config["token"]
+        self.session_prefix = config.get("session_prefix", "pickleai")
+        self.timeout_seconds = float(config.get("timeout_seconds", 300))
+        self.poll_interval = float(config.get("poll_interval_seconds", 5))
+
+        self.http = requests.Session()
+        self.http.headers.update({
+            self.header_name: self.token,
+            "Content-Type": "application/json"
+        })
+
+    # ========================================================
+    # LOAD
+    # ========================================================
+
+    @classmethod
+    def load(cls, path=CONFIG_FILE):
+
+        if not os.path.exists(path):
+            return None
+
+        try:
+
+            with open(path, "r", encoding="utf-8") as f:
+                config = json.load(f)
+
+            if not config.get("enabled", True):
+                return None
+
+            return cls(config)
+
+        except Exception as error:
+
+            print("pickle_team.json 을 읽지 못했습니다:", error)
+            return None
+
+    # ========================================================
+    # ASK
+    # ========================================================
+
+    def ask(self, message, session_id, context=""):
+
+        request_id = uuid.uuid4().hex
+
+        self._submit({
+            "requestId": request_id,
+            "sessionId": f"{self.session_prefix}-{session_id}",
+            "message": message,
+            "context": context or ""
+        })
+
+        return self._wait_for_answer(request_id)
+
+    def _submit(self, payload):
+
+        try:
+
+            response = self.http.post(
+                self.ask_url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                timeout=REQUEST_TIMEOUT
+            )
+
+        except requests.RequestException as error:
+
+            raise TeamAIError(f"질문을 보내지 못했습니다 ({error.__class__.__name__})")
+
+        if response.status_code in (401, 403):
+            raise TeamAIError("토큰이 맞지 않습니다 (pickle_team.json 의 token 확인)")
+
+        # Activepieces 는 토큰이 틀리거나 흐름이 꺼져 있으면 500 을 돌려준다.
+        if response.status_code == 500:
+            raise TeamAIError(
+                "질문 접수 실패 (HTTP 500: 토큰이 틀렸거나 Activepieces 흐름이 꺼져 있을 수 있습니다)"
+            )
+
+        if response.status_code >= 400:
+            raise TeamAIError(f"질문 접수 실패 (HTTP {response.status_code})")
+
+    def _wait_for_answer(self, request_id):
+
+        deadline = time.monotonic() + self.timeout_seconds
+        last_problem = None
+
+        while time.monotonic() < deadline:
+
+            time.sleep(self.poll_interval)
+
+            try:
+
+                response = self.http.post(
+                    self.result_url,
+                    data=json.dumps({"requestId": request_id}).encode("utf-8"),
+                    timeout=REQUEST_TIMEOUT
+                )
+
+                if response.status_code >= 400:
+                    last_problem = f"HTTP {response.status_code}"
+                    continue
+
+                data = response.json()
+
+            except (requests.RequestException, ValueError) as error:
+
+                last_problem = error.__class__.__name__
+                continue
+
+            if data.get("status") == "done" and data.get("answer"):
+                return to_plain_text(data["answer"])
+
+        detail = f", 마지막 오류: {last_problem}" if last_problem else ""
+
+        raise TeamAIError(
+            f"{int(self.timeout_seconds)}초 안에 답이 오지 않았습니다{detail}"
+        )
+
+
+# ============================================================
+# 채팅 창은 일반 텍스트만 보여 주므로 마크다운 기호를 정리한다
+# ============================================================
+
+def to_plain_text(text):
+
+    text = str(text).replace("\r\n", "\n")
+
+    # [글자](주소) -> 글자 (주소)
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", text)
+
+    # 굵게/기울임/코드 기호
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"__(.+?)__", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = text.replace("```", "")
+
+    # 제목(#), 구분선(---)
+    text = re.sub(r"^\s{0,3}#{1,6}\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"^\s*([-*_])\1{2,}\s*$", "", text, flags=re.MULTILINE)
+
+    # '* 항목' -> '- 항목'
+    text = re.sub(r"^(\s*)\*\s+", r"\1- ", text, flags=re.MULTILINE)
+
+    text = re.sub(r"\n{3,}", "\n\n", text)
+
+    return text.strip()

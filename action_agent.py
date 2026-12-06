@@ -686,6 +686,22 @@ except Exception:
 
 
 # ============================================================
+# AI TEAM (Gemini · ChatGPT · Claude)
+# ============================================================
+
+try:
+
+    from team_ai import TeamAI, TeamAIError
+
+except Exception:
+
+    TeamAI = None
+
+    class TeamAIError(Exception):
+        pass
+
+
+# ============================================================
 # ACTION AGENT
 # ============================================================
 
@@ -698,6 +714,12 @@ class ActionAgent:
         self.apps = AppScanner()
 
         self.ai = Ollama()
+
+        self.team = (
+            TeamAI.load()
+            if TeamAI
+            else None
+        )
 
         self.system = (
             SystemAgent()
@@ -794,9 +816,33 @@ User:
 Assistant:
 """
 
-        reply = self.ai.ask(
-            prompt
-        )
+        reply = None
+
+        fallback_note = ""
+
+        if self.team:
+
+            try:
+
+                reply = self.team.ask(
+                    message,
+                    session_id=self.current_chat,
+                    context=(identity + "\n" + memory_context).strip()
+                )
+
+            except TeamAIError as error:
+
+                fallback_note = (
+                    "[AI 협업팀 연결 실패: "
+                    + str(error)
+                    + " / 로컬 AI가 대신 답합니다]\n\n"
+                )
+
+        if reply is None:
+
+            reply = fallback_note + self.ai.ask(
+                prompt
+            )
 
         self.db.save_message(
             self.current_chat,

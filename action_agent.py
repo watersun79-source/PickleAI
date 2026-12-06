@@ -874,6 +874,12 @@ Assistant:
         "👎"
     )
 
+    # 데스크톱 화면(gui/index.html)은 프로필 이름이 있으면 메시지 앞에
+    # '[User name: 이름]' 줄을 붙인다. 명령은 그 줄 다음부터 찾는다.
+    PROFILE_LINE = re.compile(
+        r"\[User name: [^\r\n]*\]\r?\n"
+    )
+
     RATING_COMMANDS = (
         ("👍", 1),
         ("/good", 1),
@@ -923,6 +929,12 @@ Assistant:
         """AI 협업팀 평가·신고 명령을 처리한다. 해당 명령이 아니면 None."""
 
         text = str(message).strip()
+
+        profile = self.PROFILE_LINE.match(text)
+
+        if profile:
+
+            text = text[profile.end():].strip()
 
         if text[:1] in self.RATING_EMOJIS:
 

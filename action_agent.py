@@ -950,12 +950,21 @@ Assistant:
                 if report is not None:
                     break
 
-        diagnosis = rating is None and report is None and any(
-            self._command_rest(text, word) is not None
-            for word in self.DIAGNOSIS_COMMANDS
-        )
+        diagnosis = None
 
-        if rating is None and report is None and not diagnosis:
+        if rating is None and report is None:
+
+            for word in self.DIAGNOSIS_COMMANDS:
+
+                diagnosis = self._command_rest(
+                    text,
+                    word
+                )
+
+                if diagnosis is not None:
+                    break
+
+        if rating is None and report is None and diagnosis is None:
 
             return None
 
@@ -1012,7 +1021,8 @@ Assistant:
                     return "무엇이 문제인지 함께 적어 주세요. 예: /신고 답이 계속 영어로 나와요"
 
                 case_id = self.team.report_problem(
-                    report
+                    report,
+                    self.current_chat
                 )
 
                 return (
@@ -1025,7 +1035,11 @@ Assistant:
                     )
                 )
 
-            answer, problem = self.team.check_diagnosis()
+            # '/진단' 은 이 대화의 마지막 신고, '/진단 신고 번호' 는 그 신고를 확인한다.
+            answer, problem = self.team.check_diagnosis(
+                self.current_chat,
+                diagnosis or None
+            )
 
             if answer:
 

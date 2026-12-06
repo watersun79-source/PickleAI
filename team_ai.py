@@ -65,8 +65,11 @@ AUTO_REPORT_SAME_KIND_SECONDS = 1800   # 같은 종류 오류는 30분에 한 �
 AUTO_REPORT_MIN_GAP_SECONDS = 600      # 어떤 오류든 10분에 한 번
 AUTO_REPORT_DAILY_LIMIT = 10           # 24시간에 최대 10번
 
-# 👍/👎 로 평가할 수 있도록 마지막 협업팀 답을 기억하는 대화 수
+# 👍/👎 와 '/진단' 을 위해 마지막 협업팀 답·신고 번호를 기억하는 대화 수
 MAX_REMEMBERED_ANSWERS = 20
+
+# 4AI 팀이 주는 신고 번호 형식 (예: case-20261206071530-ab12)
+CASE_ID = re.compile(r"case-\d{14}-[a-z0-9]{1,8}")
 
 
 class TeamAIError(Exception):
@@ -134,7 +137,7 @@ class TeamAI:
 
         # 대화마다 평가(👍/👎)할 마지막 협업팀 답, 결과를 확인할 마지막 신고 번호
         self.last_answers = {}
-        self.last_case_id = None
+        self.last_cases = {}
 
         self._report_lock = threading.Lock()
         self._auto_reports = []        # (시각, 오류 종류)
@@ -204,15 +207,11 @@ class TeamAI:
 
             answer = self._wait_for_answer(request_id)
 
-            self.last_answers[chat_key] = {
+            remember(self.last_answers, chat_key, {
                 "requestId": request_id,
                 "question": str(message),
                 "answer": answer
-            }
-
-            # 오래된 대화의 답은 잊는다 (최근 대화 몇 개만 평가할 수 있으면 된다).
-            while len(self.last_answers) > MAX_REMEMBERED_ANSWERS:
-                self.last_answers.pop(next(iter(self.last_answers)))
+            })
 
             return answer
 
@@ -458,8 +457,9 @@ class TeamAI:
 
         return re.sub(r"[^A-Za-z0-9_.:-]", "", str(data.get("caseId") or ""))[:100]
 
-    def report_problem(self, problem, comment=""):
-        """사용자가 직접 문제를 알린다. 4AI 팀이 함께 원인을 찾는다. 신고 번호를 돌려준다."""
+    def report_problem(self, problem, session_id, comment=""):
+        """대화 session_id 에서 사용자가 직접 문제를 알린다. 4AI 팀이 함께 원인을 찾는다.
+        신고 번호를 돌려준다 (그 대화의 '/진단' 이 이 번호를 확인한다)."""
 
         problem = str(problem or "").strip()
 
@@ -473,7 +473,8 @@ class TeamAI:
             "comment": str(comment or "")[:1000]
         })
 
-        self.last_case_id = case_id or None
+        if case_id:
+            remember(self.last_cases, str(session_id), case_id)
 
         return case_id
 
@@ -508,8 +509,8 @@ class TeamAI:
 
         case_id = self._send_report(payload)
 
-        if rating == -1:
-            self.last_case_id = case_id or None
+        if rating == -1 and case_id:
+            remember(self.last_cases, str(session_id), case_id)
 
         return case_id
 
@@ -568,21 +569,44 @@ class TeamAI:
 
         return True
 
-    def check_diagnosis(self, case_id=None):
+    def check_diagnosis(self, session_id, case_id=None):
         """신고에 대한 4AI 팀 진단을 한 번 확인한다. (진단 글, 문제) 를 돌려준다.
 
+        case_id 가 없으면 대화 session_id 에서 마지막으로 보낸 신고(👎 포함)를 확인한다.
         진단이 아직 없으면 (None, None), 확인하지 못하면 (None, 이유).
         """
 
-        case_id = case_id or self.last_case_id
+        if case_id:
+
+            case_id = str(case_id).strip()
+
+            if not CASE_ID.fullmatch(case_id):
+                return None, "신고 번호 형식이 아닙니다 (예: case-20261206071530-ab12)"
+
+        else:
+
+            case_id = self.last_cases.get(str(session_id))
 
         if not case_id:
-            return None, "확인할 신고가 없습니다"
+            return None, (
+                "이 대화에서 보낸 신고가 없습니다. "
+                "다른 대화의 신고는 '/진단 신고 번호' 처럼 번호를 함께 적어 확인하세요"
+            )
 
         try:
             return self._poll_once(case_id, REQUEST_TIMEOUT)
         except TeamAIError as error:
             return None, str(error)
+
+
+def remember(store, key, value):
+    """대화별 기록을 남기되 최근 MAX_REMEMBERED_ANSWERS 개 대화만 둔다."""
+
+    store.pop(key, None)
+    store[key] = value
+
+    while len(store) > MAX_REMEMBERED_ANSWERS:
+        store.pop(next(iter(store)))
 
 
 def read_as_it_arrives(response):

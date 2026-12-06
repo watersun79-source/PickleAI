@@ -1515,6 +1515,15 @@ Assistant:
             chat_id
         )
 
+        # 대화 번호는 다시 쓰일 수 있으므로, 새 대화를 만들기 전에
+        # 지운 대화의 협업팀 답과 신고 번호를 잊는다.
+
+        if self.team:
+
+            self.team.forget_chat(
+                chat_id
+            )
+
         # Make sure there is always
         # a valid current chat.
 

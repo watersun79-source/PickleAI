@@ -576,6 +576,17 @@ class TeamAI:
 
         return True
 
+    def forget_chat(self, session_id):
+        """지운 대화의 마지막 답과 신고 번호를 잊는다.
+
+        대화 번호는 지운 뒤 새 대화에 다시 쓰일 수 있다. 잊지 않으면 새 대화에서
+        👎 가 지운 대화의 질문·답을 보내거나 '/진단' 이 그 신고 결과를 보여 준다.
+        """
+
+        key = str(session_id)
+        self.last_answers.pop(key, None)
+        self.last_cases.pop(key, None)
+
     def check_diagnosis(self, session_id, case_id=None):
         """신고에 대한 4AI 팀 진단을 한 번 확인한다. (진단 글, 문제) 를 돌려준다.
 

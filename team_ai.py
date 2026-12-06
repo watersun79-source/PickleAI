@@ -25,6 +25,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import uuid
 
@@ -45,9 +46,16 @@ REQUEST_TIMEOUT = 30
 # 마감 시각에 하는 마지막 결과 조회는 이 시간(초)만큼만 더 기다린다.
 FINAL_POLL_GRACE = 3
 
+# 웹훅 응답은 이 크기(바이트)까지만 받는다. 답은 보통 몇 KB 이다.
+MAX_RESPONSE_BYTES = 1_000_000
+
 
 class TeamAIError(Exception):
     """AI 협업팀에서 답을 받지 못했을 때."""
+
+
+class RequestFailed(Exception):
+    """웹훅 요청 하나가 실패했을 때. 메시지는 원래 오류 이름 (예: TimeoutError)."""
 
 
 def positive_seconds(value, name):
@@ -78,11 +86,17 @@ class TeamAI:
         # pickle_team.json 에 "share_memory": true 가 있을 때만 함께 보낸다.
         self.share_memory = config.get("share_memory", False) is True
 
-        self.http = requests.Session()
-        self.http.headers.update({
+        self.headers = {
             self.header_name: self.token,
             "Content-Type": "application/json"
-        })
+        }
+
+    def _new_session(self):
+
+        http = requests.Session()
+        http.headers.update(self.headers)
+
+        return http
 
     # ========================================================
     # LOAD
@@ -126,38 +140,109 @@ class TeamAI:
 
         return self._wait_for_answer(request_id)
 
+    # ========================================================
+    # HTTP
+    # ========================================================
+
+    def _post(self, url, payload, timeout):
+        """url 에 JSON 을 보내고 (상태 코드, 응답 본문) 을 돌려준다.
+
+        연결부터 본문을 다 받을 때까지 전체를 시계 기준 timeout 초 안에 끝낸다.
+        requests 의 timeout 은 소켓을 한 번 읽을 때마다의 대기 시간이라, 서버가
+        조금씩 계속 보내거나 주소 찾기(DNS)가 늦으면 훨씬 오래 걸릴 수 있다.
+        그래서 요청은 따로 만든 세션으로 별도 스레드에서 하고, 시간이 지나면
+        기다리지 않는다 (늦게 끝난 요청의 결과는 버린다).
+
+        어떤 이유로든 실패하면 RequestFailed 하나로 알린다.
+        """
+
+        deadline = time.monotonic() + timeout
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        outcome = []
+
+        def run():
+
+            try:
+                outcome.append((True, self._post_blocking(url, data, timeout, deadline)))
+            except Exception as error:
+                outcome.append((False, error))
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(timeout)
+
+        if not outcome:
+            raise RequestFailed("TimeoutError")
+
+        ok, value = outcome[0]
+
+        if not ok:
+            raise RequestFailed(value.__class__.__name__) from value
+
+        return value
+
+    def _post_blocking(self, url, data, timeout, deadline):
+
+        with self._new_session() as http:
+
+            # 다른 주소로 넘어가면 토큰 헤더와 대화 내용이 그쪽으로 가므로 따라가지 않는다.
+            response = http.post(
+                url,
+                data=data,
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True
+            )
+
+            with response:
+
+                body = bytearray()
+
+                if response.status_code < 300:
+
+                    # 들어온 만큼씩 받으면서 시간과 크기를 확인한다 (늦게 끝난 스레드도 곧 멈춘다).
+                    for chunk in read_as_it_arrives(response):
+
+                        body += chunk
+
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("응답 본문을 제한 시간 안에 다 받지 못함")
+
+                        if len(body) > MAX_RESPONSE_BYTES:
+                            raise ValueError("응답이 너무 큼")
+
+                return response.status_code, bytes(body)
+
+    # ========================================================
+    # SUBMIT / POLL
+    # ========================================================
+
     def _submit(self, payload):
 
         try:
 
-            response = self.http.post(
-                self.ask_url,
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                timeout=REQUEST_TIMEOUT,
-                # 다른 주소로 넘어가면 토큰 헤더와 대화 내용이 그쪽으로 간다.
-                allow_redirects=False
-            )
+            status, _ = self._post(self.ask_url, payload, REQUEST_TIMEOUT)
 
-        except requests.RequestException as error:
+        except RequestFailed as error:
 
-            raise TeamAIError(f"질문을 보내지 못했습니다 ({error.__class__.__name__})")
+            raise TeamAIError(f"질문을 보내지 못했습니다 ({error})")
 
-        if 300 <= response.status_code < 400:
+        if 300 <= status < 400:
             raise TeamAIError(
-                f"질문 접수 실패 (HTTP {response.status_code}: 다른 주소로 이동하라는 응답은 따르지 않습니다)"
+                f"질문 접수 실패 (HTTP {status}: 다른 주소로 이동하라는 응답은 따르지 않습니다)"
             )
 
-        if response.status_code in (401, 403):
+        if status in (401, 403):
             raise TeamAIError("토큰이 맞지 않습니다 (pickle_team.json 의 token 확인)")
 
         # Activepieces 는 토큰이 틀리거나 흐름이 꺼져 있으면 500 을 돌려준다.
-        if response.status_code == 500:
+        if status == 500:
             raise TeamAIError(
                 "질문 접수 실패 (HTTP 500: 토큰이 틀렸거나 Activepieces 흐름이 꺼져 있을 수 있습니다)"
             )
 
-        if response.status_code >= 400:
-            raise TeamAIError(f"질문 접수 실패 (HTTP {response.status_code})")
+        if status >= 400:
+            raise TeamAIError(f"질문 접수 실패 (HTTP {status})")
 
     def _wait_for_answer(self, request_id):
 
@@ -199,24 +284,19 @@ class TeamAI:
 
         try:
 
-            response = self.http.post(
-                self.result_url,
-                data=json.dumps({"requestId": request_id}).encode("utf-8"),
-                timeout=timeout,
-                allow_redirects=False
-            )
+            status, body = self._post(self.result_url, {"requestId": request_id}, timeout)
 
-        except requests.RequestException as error:
+        except RequestFailed as error:
 
-            return None, error.__class__.__name__
+            return None, str(error)
 
         # 3xx(다른 주소로 이동)도 따르지 않고 조회 오류로 본다.
-        if response.status_code >= 300:
-            return None, f"HTTP {response.status_code}"
+        if status >= 300:
+            return None, f"HTTP {status}"
 
         try:
 
-            data = response.json()
+            data = json.loads(body)
 
         except ValueError as error:
 
@@ -233,6 +313,32 @@ class TeamAI:
             return to_plain_text(answer), None
 
         return None, None
+
+
+def read_as_it_arrives(response):
+    """응답 본문을 도착하는 대로 조금씩 돌려준다.
+
+    iter_content(1024) 는 1024 바이트가 찰 때까지 기다리므로, 서버가 조금씩
+    보내면 그사이 시간을 확인할 수 없다. urllib3 2.3 이상은 read1 로 한 번
+    읽은 만큼 바로 받고, 그보다 오래된 버전에서는 1 바이트씩 받는다.
+    """
+
+    raw = response.raw
+
+    if hasattr(raw, "read1"):
+
+        while True:
+
+            chunk = raw.read1(1024, decode_content=True)
+
+            if not chunk:
+                return
+
+            yield chunk
+
+    else:
+
+        yield from response.iter_content(chunk_size=1)
 
 
 # ============================================================
